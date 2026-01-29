@@ -20,11 +20,14 @@ import warnings
 from collections.abc import Sequence
 from typing import Any
 
+import warp as wp
+from isaaclab_experimental.managers import ActionManager
+
 from isaaclab.envs.common import VecEnvObs
 from isaaclab.envs.manager_based_env_cfg import ManagerBasedEnvCfg
 from isaaclab.envs.ui import ViewportCameraController
 from isaaclab.envs.utils.io_descriptors import export_articulations_data, export_scene_data
-from isaaclab.managers import ActionManager, EventManager, ObservationManager, RecorderManager
+from isaaclab.managers import EventManager, ObservationManager, RecorderManager
 from isaaclab.scene import InteractiveScene
 from isaaclab.sim import SimulationContext
 from isaaclab.sim.utils import use_stage
@@ -433,7 +436,13 @@ class ManagerBasedEnvWarp:
             A tuple containing the observations and extras.
         """
         # process actions
-        self.action_manager.process_action(action.to(self.device))
+        action_device = action.to(self.device)
+        if action_device.dtype != torch.float32:
+            action_device = action_device.float()
+        if not action_device.is_contiguous():
+            action_device = action_device.contiguous()
+        action_wp = wp.from_torch(action_device, dtype=wp.float32)
+        self.action_manager.process_action(action_wp)
 
         self.recorder_manager.record_pre_step()
 
@@ -535,7 +544,11 @@ class ManagerBasedEnvWarp:
         info = self.observation_manager.reset(env_ids)
         self.extras["log"].update(info)
         # -- action manager
-        info = self.action_manager.reset(env_ids)
+        # TODO(jichuanh): mask should be natively provided
+        mask = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        mask[env_ids] = True
+        mask_wp = wp.from_torch(mask, dtype=wp.bool)
+        info = self.action_manager.reset(mask=mask_wp)
         self.extras["log"].update(info)
         # -- event manager
         info = self.event_manager.reset(env_ids)

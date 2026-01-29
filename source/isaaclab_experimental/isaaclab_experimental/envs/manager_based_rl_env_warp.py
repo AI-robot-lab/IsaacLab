@@ -20,6 +20,7 @@ import torch
 from collections.abc import Sequence
 from typing import Any, ClassVar
 
+import warp as wp
 from isaaclab_experimental.managers import RewardManager
 
 from isaaclab.envs.common import VecEnvStepReturn
@@ -180,14 +181,14 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
             A tuple containing the observations, rewards, resets (terminated and truncated) and extras.
         """
         # process actions
-        action_device = action.to(self.device)
+        action_wp = wp.from_torch(action)
         with Timer(
             name="action_manager.process_action",
             msg="ActionManager.process_action took:",
             enable=True,
             format="us",
         ):
-            self.action_manager.process_action(action_device)
+            self.action_manager.process_action(action_wp)
 
         self.recorder_manager.record_pre_step()
 
@@ -427,7 +428,11 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
         info = self.observation_manager.reset(env_ids)
         self.extras["log"].update(info)
         # -- action manager
-        info = self.action_manager.reset(env_ids)
+        # TODO(jichuanh): mask should be natively provided
+        mask = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        mask[env_ids] = True
+        mask_wp = wp.from_torch(mask, dtype=wp.bool)
+        info = self.action_manager.reset(mask=mask_wp)
         self.extras["log"].update(info)
         # -- rewards manager
         info = self.reward_manager.reset(env_ids)
