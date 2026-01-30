@@ -328,12 +328,12 @@ class G1LocomanipulationSDGEnv(LocomanipulationSDGEnv):
         ]
 
         obstacles += [
-                SceneFixture.from_boundary(
-                    self.scene,
-                    f"box_{i}",
-                    np.array([[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]]),
-                    0.05,
-                )
+            SceneFixture.from_boundary(
+                self.scene,
+                f"box_{i}",
+                np.array([[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]]),
+                0.05,
+            )
             for i in range(self._num_boxes)
         ]
 

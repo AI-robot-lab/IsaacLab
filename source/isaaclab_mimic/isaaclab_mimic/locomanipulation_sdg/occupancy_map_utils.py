@@ -694,10 +694,13 @@ def occupancy_map_add_to_stage(
         draw = ImageDraw.Draw(image)
         line_coordinates = []
         path_pixels = occupancy_map.world_to_pixel_numpy(draw_path)
-        for i in range(len(path_pixels)):
-            line_coordinates.append(int(path_pixels[i, 0]))
-            line_coordinates.append(int(path_pixels[i, 1]))
         width_pixels = draw_path_line_width_meter / occupancy_map.resolution
+        circle_radius = int(width_pixels / 2)
+        for i in range(len(path_pixels)):
+            x, y = int(path_pixels[i, 0]), int(path_pixels[i, 1])
+            line_coordinates.append(x)
+            line_coordinates.append(y)
+            draw.ellipse([x - circle_radius, y - circle_radius, x + circle_radius, y + circle_radius], fill="red")
         draw.line(line_coordinates, fill="green", width=int(width_pixels / 2), joint="curve")
 
     # need to flip, ros uses inverted coordinates on y axis
