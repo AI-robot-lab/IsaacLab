@@ -92,6 +92,14 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
         # store the render mode
         self.render_mode = render_mode
 
+        # -- warp graph capture
+        # These graphs are cached by function name (see `_wp_capture_or_launch`).
+        self._wp_graphs: dict[str, Any] = {}
+        # Persistent action input buffer to keep pointer stable for captured graphs.
+        self._action_in_wp: wp.array = wp.zeros(
+            (self.num_envs, self.action_manager.total_action_dim), dtype=wp.float32, device=self.device
+        )
+
         # initialize data and constants
         # -- set the framerate of the gym video recorder wrapper so that the playback speed of the produced video matches the simulation
         self.metadata["render_fps"] = 1 / self.step_dt
@@ -160,6 +168,45 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
     Operations - MDP
     """
 
+    def invalidate_wp_graphs(self) -> None:
+        """Invalidate all cached Warp graphs.
+
+        Call this if the captured launch topology changes (e.g. different term list, shapes, etc.).
+        """
+        self._wp_graphs.clear()
+
+    def _wp_capture_or_launch(self, fn, *args, **kwargs):
+        """Capture a Warp CUDA graph for ``fn`` on first call, then replay it.
+
+        Notes:
+        - The cache key is ``fn.__name__`` (intended for bound methods).
+        - The function body is *not* executed on replay; only the captured CUDA graph is launched.
+          Therefore, only capture functions that operate purely via persistent CUDA buffers.
+        """
+        print("[INFO] Running captured graph for function: ", fn.__name__)
+        fn_name = fn.__name__
+        graph = self._wp_graphs.get(fn_name)
+        if graph is None:
+            with wp.ScopedCapture() as capture:
+                fn(*args, **kwargs)
+            self._wp_graphs[fn_name] = capture.graph
+        else:
+            wp.capture_launch(graph)
+
+    def step_warp_action_process(self) -> None:
+        """Captured stage: process actions (env-step frequency)."""
+        assert self._action_in_wp is not None
+        self.action_manager.process_action(self._action_in_wp)
+
+    def step_warp_action_apply(self) -> None:
+        """Captured stage: apply actions + write to sim (sim-step frequency)."""
+        self.action_manager.apply_action()
+        self.scene.write_data_to_sim()
+
+    def step_warp_reward_compute(self, dt: float) -> None:
+        """Captured stage: compute rewards (env-step frequency)."""
+        self.reward_buf = self.reward_manager.compute(dt=dt)
+
     @Timer(name="env_step", msg="Step took:", enable=True, format="us")
     def step(self, action: torch.Tensor) -> VecEnvStepReturn:
         """Execute one time-step of the environment's dynamics and reset terminated environments.
@@ -181,14 +228,18 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
             A tuple containing the observations, rewards, resets (terminated and truncated) and extras.
         """
         # process actions
-        action_wp = wp.from_torch(action)
+        # NOTE: keep a persistent action input buffer for graph pointer stability
+
+        action_device = action.to(self.device)
+        self._action_in_wp = wp.from_torch(action_device, dtype=wp.float32)
+
         with Timer(
             name="action_manager.process_action",
             msg="ActionManager.process_action took:",
             enable=True,
             format="us",
         ):
-            self.action_manager.process_action(action_wp)
+            self._wp_capture_or_launch(self.step_warp_action_process)
 
         self.recorder_manager.record_pre_step()
 
@@ -206,9 +257,8 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
                 enable=True,
                 format="us",
             ):
-                self.action_manager.apply_action()
-            # set actions into simulator
-            self.scene.write_data_to_sim()
+                self._wp_capture_or_launch(self.step_warp_action_apply)
+
             # simulate
             with Timer(name="simulate", msg="Newton simulation step took:", enable=True, format="us"):
                 self.sim.step(render=False)
@@ -244,7 +294,7 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
             enable=True,
             format="us",
         ):
-            self.reward_buf = self.reward_manager.compute(dt=self.step_dt)
+            self._wp_capture_or_launch(self.step_warp_reward_compute, float(self.step_dt))
 
         if len(self.recorder_manager.active_terms) > 0:
             # update observations for recording if needed

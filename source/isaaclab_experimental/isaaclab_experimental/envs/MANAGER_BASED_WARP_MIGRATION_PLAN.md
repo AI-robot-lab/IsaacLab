@@ -83,6 +83,17 @@ Notes (Torch → Warp porting):
   `(action_dim, 2)` for `clip`) and index by `j` inside kernels. This avoids redundant per-env storage and extra broadcast kernels,
   while preserving behavior.
 
+Notes (Warp CUDA graph capture in manager-based env):
+- Partition the env step into **small stage functions** that only touch persistent CUDA buffers, then capture/replay them with Warp:
+  - `step_warp_action_process(...)`: `ActionManager.process_action` (env-step)
+  - `step_warp_action_apply(...)`: `ActionManager.apply_action` + `scene.write_data_to_sim` (sim-step)
+  - `step_warp_reward_compute(dt)`: `RewardManager.compute(dt)` (env-step)
+- Use a helper like `capture_or_launch(fn, *args, **kwargs)` keyed by `fn.__name__` to standardize:
+  “if first time: `wp.ScopedCapture()`; else: `wp.capture_launch(graph)`”.
+- Any captured stage that reads inputs must read from **stable pointers**:
+  e.g. keep a persistent `wp.array` action input buffer and copy incoming actions into it each step.
+- If the launch topology changes (term list / shapes / enabling debug-vis, etc.), invalidate cached graphs and recapture.
+
 ### Phase 3 — Dependency surfacing and hybrid handling
 
 What:

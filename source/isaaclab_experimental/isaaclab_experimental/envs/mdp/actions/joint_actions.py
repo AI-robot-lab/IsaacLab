@@ -102,6 +102,8 @@ class JointAction(ActionTerm):
     """The offset applied to the input action."""
     _clip: wp.array
     """The clip applied to the input action."""
+    _joint_mask: wp.array
+    """A persistent joint mask for capturable action application."""
 
     def __init__(self, cfg: actions_cfg.JointActionCfg, env: ManagerBasedEnv) -> None:
         # initialize the action term
@@ -121,6 +123,11 @@ class JointAction(ActionTerm):
         # Avoid indexing across all joints for efficiency
         if self._num_joints == self._asset.num_joints and not self.cfg.preserve_order:
             self._joint_ids = slice(None)
+
+        # Pre-compute a per-term (non-shared) joint mask.
+        # NOTE: ArticulationData uses a shared scratch mask for ids->mask resolution, so we must clone the
+        # resolved mask to keep it stable when multiple action terms control different joint subsets.
+        self._joint_mask = wp.clone(self._asset.data.resolve_joint_mask(joint_ids=self._joint_ids))
 
         # create tensors for raw and processed actions (Warp)
         self._raw_actions = wp.zeros((self.num_envs, self.action_dim), dtype=wp.float32, device=self.device)
@@ -167,6 +174,7 @@ class JointAction(ActionTerm):
         clip_low_vec = wp.array(clip_low, dtype=wp.float32, device=self.device)
         clip_high_vec = wp.array(clip_high, dtype=wp.float32, device=self.device)
         self._clip = wp.zeros((self.action_dim, 2), dtype=wp.float32, device=self.device)
+        # TODO(jichuanh): use np.stack([a, b], axis=0)
         wp.launch(
             kernel=_set_clip_1d_to_2d,
             dim=self.action_dim,
@@ -269,4 +277,4 @@ class JointEffortAction(JointAction):
 
     def apply_actions(self):
         # set joint effort targets
-        self._asset.set_joint_effort_target(self.processed_actions, joint_ids=self._joint_ids)
+        self._asset.set_joint_effort_target(self.processed_actions, joint_mask=self._joint_mask)
