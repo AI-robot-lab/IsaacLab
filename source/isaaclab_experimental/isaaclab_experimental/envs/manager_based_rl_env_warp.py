@@ -21,11 +21,11 @@ from collections.abc import Sequence
 from typing import Any, ClassVar
 
 import warp as wp
-from isaaclab_experimental.managers import RewardManager
+from isaaclab_experimental.managers import RewardManager, TerminationManager
 
 from isaaclab.envs.common import VecEnvStepReturn
 from isaaclab.envs.manager_based_rl_env_cfg import ManagerBasedRLEnvCfg
-from isaaclab.managers import CommandManager, CurriculumManager, TerminationManager
+from isaaclab.managers import CommandManager, CurriculumManager
 from isaaclab.ui.widgets import ManagerLiveVisualizer
 from isaaclab.utils.timer import Timer
 
@@ -93,7 +93,7 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
         self.render_mode = render_mode
 
         # -- warp graph capture
-        # These graphs are cached by function name (see `_wp_capture_or_launch`).
+        # These graphs are cached by stage name (see `_wp_capture_or_launch`).
         self._wp_graphs: dict[str, Any] = {}
         # Persistent action input buffer to keep pointer stable for captured graphs.
         self._action_in_wp: wp.array = wp.zeros(
@@ -175,21 +175,23 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
         """
         self._wp_graphs.clear()
 
-    def _wp_capture_or_launch(self, fn, *args, **kwargs):
-        """Capture a Warp CUDA graph for ``fn`` on first call, then replay it.
+    def _wp_capture_or_launch(self, stage: str, calls: Sequence[dict[str, Any]]) -> None:
+        """Capture a Warp CUDA graph for a stage on first call, then replay it.
 
         Notes:
-        - The cache key is ``fn.__name__`` (intended for bound methods).
         - The function body is *not* executed on replay; only the captured CUDA graph is launched.
-          Therefore, only capture functions that operate purely via persistent CUDA buffers.
+          Therefore, only capture stages that operate purely via persistent CUDA buffers.
         """
-        print("[INFO] Running captured graph for function: ", fn.__name__)
-        fn_name = fn.__name__
-        graph = self._wp_graphs.get(fn_name)
+        print("[INFO] Running captured graph for stage: ", stage)
+        graph = self._wp_graphs.get(stage)
         if graph is None:
             with wp.ScopedCapture() as capture:
-                fn(*args, **kwargs)
-            self._wp_graphs[fn_name] = capture.graph
+                for spec in calls:
+                    fn = spec["fn"]
+                    fn_args = spec.get("args", ())
+                    fn_kwargs = spec.get("kwargs", {})
+                    fn(*fn_args, **fn_kwargs)
+            self._wp_graphs[stage] = capture.graph
         else:
             wp.capture_launch(graph)
 
@@ -206,6 +208,12 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
     def step_warp_reward_compute(self, dt: float) -> None:
         """Captured stage: compute rewards (env-step frequency)."""
         self.reward_buf = self.reward_manager.compute(dt=dt)
+
+    def step_warp_termination_compute(self) -> None:
+        """Captured stage: compute terminations (env-step frequency)."""
+        self.reset_buf = self.termination_manager.compute()
+        self.reset_terminated = self.termination_manager.terminated
+        self.reset_time_outs = self.termination_manager.time_outs
 
     @Timer(name="env_step", msg="Step took:", enable=True, format="us")
     def step(self, action: torch.Tensor) -> VecEnvStepReturn:
@@ -228,10 +236,15 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
             A tuple containing the observations, rewards, resets (terminated and truncated) and extras.
         """
         # process actions
-        # NOTE: keep a persistent action input buffer for graph pointer stability
-
+        # NOTE: keep a persistent action input buffer for graph pointer stability.
+        # IMPORTANT: Do NOT re-wrap/replace the `wp.array` used by captured graphs each step.
+        # Instead, copy the latest actions into the persistent buffer.
         action_device = action.to(self.device)
-        self._action_in_wp = wp.from_torch(action_device, dtype=wp.float32)
+        if action_device.dtype != torch.float32:
+            action_device = action_device.float()
+        if not action_device.is_contiguous():
+            action_device = action_device.contiguous()
+        wp.copy(self._action_in_wp, wp.from_torch(action_device, dtype=wp.float32))
 
         with Timer(
             name="action_manager.process_action",
@@ -239,7 +252,7 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
             enable=True,
             format="us",
         ):
-            self._wp_capture_or_launch(self.step_warp_action_process)
+            self._wp_capture_or_launch(stage="warp_action_process", calls=[{"fn": self.step_warp_action_process}])
 
         self.recorder_manager.record_pre_step()
 
@@ -257,7 +270,7 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
                 enable=True,
                 format="us",
             ):
-                self._wp_capture_or_launch(self.step_warp_action_apply)
+                self._wp_capture_or_launch(stage="warp_action_apply", calls=[{"fn": self.step_warp_action_apply}])
 
             # simulate
             with Timer(name="simulate", msg="Newton simulation step took:", enable=True, format="us"):
@@ -276,25 +289,15 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
         self.episode_length_buf += 1  # step in current episode (per env)
         self.common_step_counter += 1  # total step (common for all envs)
 
-        # -- check terminations
-        with Timer(
-            name="termination_manager.compute",
-            msg="TerminationManager.compute took:",
-            enable=True,
-            format="us",
-        ):
-            self.reset_buf = self.termination_manager.compute()
-            self.reset_terminated = self.termination_manager.terminated
-            self.reset_time_outs = self.termination_manager.time_outs
-
-        # -- reward computation
-        with Timer(
-            name="reward_manager.compute",
-            msg="RewardManager.compute took:",
-            enable=True,
-            format="us",
-        ):
-            self._wp_capture_or_launch(self.step_warp_reward_compute, float(self.step_dt))
+        # -- post-processing (termination + reward) captured as a single stage
+        with Timer(name="post_processing", msg="Termination+Reward took:", enable=True, format="us"):
+            self._wp_capture_or_launch(
+                stage="warp_post_term_reward",
+                calls=[
+                    {"fn": self.step_warp_termination_compute},
+                    {"fn": self.step_warp_reward_compute, "args": (float(self.step_dt),)},
+                ],
+            )
 
         if len(self.recorder_manager.active_terms) > 0:
             # update observations for recording if needed

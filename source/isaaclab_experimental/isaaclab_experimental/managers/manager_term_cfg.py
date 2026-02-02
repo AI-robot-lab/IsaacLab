@@ -38,3 +38,23 @@ class RewardTermCfg(_ManagerTermBaseCfg):
 
     weight: float = MISSING
     """The weight of the reward term."""
+
+
+@configclass
+class TerminationTermCfg(_ManagerTermBaseCfg):
+    """Configuration for a termination term (experimental, Warp-first).
+
+    The function is expected to write termination flags into a pre-allocated Warp buffer.
+
+    Expected signature:
+
+    - ``func(env, out, **params) -> None``
+
+    where ``out`` is a Warp array of shape ``(num_envs,)`` with boolean dtype.
+    """
+
+    func: Callable[..., None] = MISSING
+    """The function to be called to fill the pre-allocated termination buffer."""
+
+    time_out: bool = False
+    """Whether the termination term contributes towards episodic timeouts. Defaults to False."""

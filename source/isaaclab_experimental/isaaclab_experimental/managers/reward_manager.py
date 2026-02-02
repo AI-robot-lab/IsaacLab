@@ -61,6 +61,19 @@ def _accumulate_reward_term(
     step_reward[i, term_idx] = weighted
 
 
+@wp.kernel
+def _reward_pre_compute_reset(reward_buf: wp.array(dtype=wp.float32), step_reward: wp.array(dtype=wp.float32, ndim=2)):
+    """Reset per-step reward buffers.
+
+    Launched with dim = (num_envs,) to reset `reward_buf` and clear the corresponding row in `step_reward`.
+    This works even when `step_reward.shape[1] == 0` (no terms).
+    """
+    env_id = wp.tid()
+    reward_buf[env_id] = 0.0
+    for term_idx in range(step_reward.shape[1]):
+        step_reward[env_id, term_idx] = 0.0
+
+
 class RewardManager(ManagerBase):
     """Manager for computing reward signals for a given world.
 
@@ -208,9 +221,14 @@ class RewardManager(ManagerBase):
         Returns:
             The net reward signal of shape (num_envs,).
         """
-        # reset computation
-        self._reward_buf.fill_(0.0)
-        self._step_reward.fill_(0.0)
+        # TODO: Investigate performance diff between two .fill_ and kernel launch
+        # reset computation (Warp buffers) in a single kernel launch
+        wp.launch(
+            kernel=_reward_pre_compute_reset,
+            dim=self.num_envs,
+            inputs=[self._reward_buf, self._step_reward],
+            device=self.device,
+        )
         # iterate over all the reward terms (Python loop; per-term math is warp)
         for term_idx, (name, term_cfg) in enumerate(zip(self._term_names, self._term_cfgs)):
             # skip if weight is zero (kind of a micro-optimization)
