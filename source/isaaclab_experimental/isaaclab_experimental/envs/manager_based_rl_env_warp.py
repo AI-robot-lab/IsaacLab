@@ -215,6 +215,15 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
         self.reset_terminated = self.termination_manager.terminated
         self.reset_time_outs = self.termination_manager.time_outs
 
+    def step_warp_observation_compute(self, update_history: bool) -> None:
+        """Captured stage: compute observations (env-step frequency).
+
+        Notes:
+        - This must not allocate per-step. The experimental Warp-first ObservationManager returns
+          persistent torch views backed by pre-allocated Warp buffers.
+        """
+        self.obs_buf = self.observation_manager.compute(update_history=update_history)
+
     @Timer(name="env_step", msg="Step took:", enable=True, format="us")
     def step(self, action: torch.Tensor) -> VecEnvStepReturn:
         """Execute one time-step of the environment's dynamics and reset terminated environments.
@@ -307,7 +316,10 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
                 enable=True,
                 format="us",
             ):
-                self.obs_buf = self.observation_manager.compute()
+                self._wp_capture_or_launch(
+                    stage="warp_observation_compute_no_history",
+                    calls=[{"fn": self.step_warp_observation_compute, "kwargs": {"update_history": False}}],
+                )
             self.recorder_manager.record_post_step()
 
         # -- reset envs that terminated/timed-out and log the episode information
@@ -347,7 +359,10 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
             enable=True,
             format="us",
         ):
-            self.obs_buf = self.observation_manager.compute(update_history=True)
+            self._wp_capture_or_launch(
+                stage="warp_observation_compute_update_history",
+                calls=[{"fn": self.step_warp_observation_compute, "kwargs": {"update_history": True}}],
+            )
 
         # return observations, rewards, resets and extras
         return self.obs_buf, self.reward_buf, self.reset_terminated, self.reset_time_outs, self.extras

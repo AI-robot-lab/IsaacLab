@@ -26,6 +26,7 @@ class SceneEntityCfg(_SceneEntityCfg):
     """
 
     joint_mask: wp.array | None = None
+    joint_ids_wp: wp.array | None = None
 
     def resolve(self, scene: InteractiveScene):
         # run the stable resolution first (fills joint_ids/body_ids from names/regex)
@@ -36,9 +37,12 @@ class SceneEntityCfg(_SceneEntityCfg):
 
         # Pre-allocate a full-length mask (all True for default selection).
         if self.joint_ids == slice(None):
+            joint_ids_list = list(range(entity.num_joints))
             mask_list = [True] * entity.num_joints
         else:
+            joint_ids_list = list(self.joint_ids)
             mask_list = [False] * entity.num_joints
-            for idx in self.joint_ids:
+            for idx in joint_ids_list:
                 mask_list[idx] = True
         self.joint_mask = wp.array(mask_list, dtype=wp.bool, device=scene.device)
+        self.joint_ids_wp = wp.array(joint_ids_list, dtype=wp.int32, device=scene.device)

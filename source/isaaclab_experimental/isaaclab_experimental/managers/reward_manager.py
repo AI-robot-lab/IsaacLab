@@ -43,26 +43,37 @@ def _zero_selected(values: wp.array(dtype=wp.float32), env_ids: wp.array(dtype=w
 
 
 @wp.kernel
-def _accumulate_reward_term(
-    term_out: wp.array(dtype=wp.float32),
+def _reward_finalize(
+    term_outs: wp.array(dtype=wp.float32, ndim=2),
+    term_weights: wp.array(dtype=wp.float32),
     reward_buf: wp.array(dtype=wp.float32),
-    episode_sum: wp.array(dtype=wp.float32),
+    episode_sums: wp.array(dtype=wp.float32, ndim=2),
     step_reward: wp.array(dtype=wp.float32, ndim=2),
-    term_idx: int,
-    weight: float,
     dt: float,
 ):
-    i = wp.tid()
-    raw = term_out[i]
-    weighted = raw * weight
-    reward_buf[i] += weighted * dt
-    episode_sum[i] += weighted * dt
-    # store weighted reward rate (matches old: value/dt)
-    step_reward[i, term_idx] = weighted
+    env_id = wp.tid()
+
+    total = wp.float32(0.0)
+    for term_idx in range(term_outs.shape[0]):
+        weight = term_weights[term_idx]
+        if weight != 0.0:
+            raw = term_outs[term_idx, env_id]
+            weighted = raw * weight
+            # store weighted reward rate (matches old: value/dt)
+            step_reward[env_id, term_idx] = weighted
+            val = weighted * dt
+            total += val
+            episode_sums[term_idx, env_id] += val
+
+    reward_buf[env_id] = total
 
 
 @wp.kernel
-def _reward_pre_compute_reset(reward_buf: wp.array(dtype=wp.float32), step_reward: wp.array(dtype=wp.float32, ndim=2)):
+def _reward_pre_compute_reset(
+    reward_buf: wp.array(dtype=wp.float32),
+    step_reward: wp.array(dtype=wp.float32, ndim=2),
+    term_outs: wp.array(dtype=wp.float32, ndim=2),
+):
     """Reset per-step reward buffers.
 
     Launched with dim = (num_envs,) to reset `reward_buf` and clear the corresponding row in `step_reward`.
@@ -70,8 +81,9 @@ def _reward_pre_compute_reset(reward_buf: wp.array(dtype=wp.float32), step_rewar
     """
     env_id = wp.tid()
     reward_buf[env_id] = 0.0
-    for term_idx in range(step_reward.shape[1]):
+    for term_idx in range(term_outs.shape[0]):
         step_reward[env_id, term_idx] = 0.0
+        term_outs[term_idx, env_id] = 0.0
 
 
 class RewardManager(ManagerBase):
@@ -110,28 +122,68 @@ class RewardManager(ManagerBase):
 
         # call the base class constructor (this will parse the terms config)
         super().__init__(cfg, env)
-        # allocate persistent warp output buffer for each term (raw, unweighted)
-        # TODO(jichuanh): What's the best way? Can it be done in the term base class?
-        for term_cfg in self._term_cfgs:
-            term_cfg.out = wp.zeros((self.num_envs,), dtype=wp.float32, device=self.device)
+        self._term_name_to_term_idx = {name: i for i, name in enumerate(self._term_names)}
+
+        num_terms = len(self._term_names)
+
+        # persistent term output buffer (raw, unweighted) laid out as (term, env) for contiguous per-term ops
+        self._term_outs_wp = wp.zeros((num_terms, self.num_envs), dtype=wp.float32, device=self.device)
+        # per-term output buffers are views into rows of `_term_outs_wp` (Warp)
+        self._term_out_views_wp: list[wp.array] = []
+        if num_terms > 0:
+            row_stride = self._term_outs_wp.strides[0]
+            col_stride = self._term_outs_wp.strides[1]
+            base_ptr = self._term_outs_wp.ptr
+            for term_idx, term_cfg in enumerate(self._term_cfgs):
+                out_view = wp.array(
+                    ptr=base_ptr + term_idx * row_stride,
+                    dtype=wp.float32,
+                    shape=(self.num_envs,),
+                    strides=(col_stride,),
+                    device=self.device,
+                )
+                self._term_out_views_wp.append(out_view)
+                term_cfg.out = out_view
 
         # prepare extra info to store individual reward term information (warp buffers)
-        self._episode_sums = {}
-        for term_name in self._term_names:
-            self._episode_sums[term_name] = wp.zeros((self.num_envs,), dtype=wp.float32, device=self.device)
-        # create buffer for managing reward per environment (warp buffer)
-        self._reward_buf = wp.zeros((self.num_envs,), dtype=wp.float32, device=self.device)
+        self._episode_sums_wp = wp.zeros((num_terms, self.num_envs), dtype=wp.float32, device=self.device)
+        self._episode_sum_views_wp: dict[str, wp.array] = {}
+        if num_terms > 0:
+            row_stride = self._episode_sums_wp.strides[0]
+            col_stride = self._episode_sums_wp.strides[1]
+            base_ptr = self._episode_sums_wp.ptr
+            for term_idx, term_name in enumerate(self._term_names):
+                sum_view = wp.array(
+                    ptr=base_ptr + term_idx * row_stride,
+                    dtype=wp.float32,
+                    shape=(self.num_envs,),
+                    strides=(col_stride,),
+                    device=self.device,
+                )
+                self._episode_sum_views_wp[term_name] = sum_view
+        # per-env reward buffer (Warp)
+        self._reward_wp = wp.zeros((self.num_envs,), dtype=wp.float32, device=self.device)
 
         # buffer which stores the current step reward rate for each term for each environment (warp buffer)
-        self._step_reward = wp.zeros((self.num_envs, len(self._term_names)), dtype=wp.float32, device=self.device)
+        self._step_reward_wp = wp.zeros((self.num_envs, num_terms), dtype=wp.float32, device=self.device)
+
+        # per-term weights stored on-device for single-kernel accumulation
+        self._term_weights_wp = wp.array(
+            [float(term_cfg.weight) for term_cfg in self._term_cfgs], dtype=wp.float32, device=self.device
+        )
 
         # persistent "all env ids" buffer for reset() reductions (warp buffer)
         self._all_env_ids_wp = wp.array(list(range(self.num_envs)), dtype=wp.int64, device=self.device)
 
         # per-term scalar buffers used for reset-time logging (warp buffers)
-        self._episode_sum_avg = {}
+        self._episode_sum_avg_wp = {}
         for term_name in self._term_names:
-            self._episode_sum_avg[term_name] = wp.zeros((1,), dtype=wp.float32, device=self.device)
+            self._episode_sum_avg_wp[term_name] = wp.zeros((1,), dtype=wp.float32, device=self.device)
+
+        # persistent torch tensor views (helpful for CUDA graph capture)
+        self._reward_tensor_view = wp.to_torch(self._reward_wp)
+        self._step_reward_tensor_view = wp.to_torch(self._step_reward_wp)
+        self._term_weights_tensor_view = wp.to_torch(self._term_weights_wp)
 
     def __str__(self) -> str:
         """Returns: A string representation for reward manager."""
@@ -190,8 +242,8 @@ class RewardManager(ManagerBase):
             num_ids = len(env_ids)
 
         # compute and reset episodic sums
-        for key, episode_sum in self._episode_sums.items():
-            avg_scalar = self._episode_sum_avg[key]
+        for key, episode_sum in self._episode_sum_views_wp.items():
+            avg_scalar = self._episode_sum_avg_wp[key]
             avg_scalar.zero_()
             scale = 1.0 / (num_ids * self._env.max_episode_length_s)
             wp.launch(
@@ -226,36 +278,34 @@ class RewardManager(ManagerBase):
         wp.launch(
             kernel=_reward_pre_compute_reset,
             dim=self.num_envs,
-            inputs=[self._reward_buf, self._step_reward],
+            inputs=[self._reward_wp, self._step_reward_wp, self._term_outs_wp],
             device=self.device,
         )
         # iterate over all the reward terms (Python loop; per-term math is warp)
-        for term_idx, (name, term_cfg) in enumerate(zip(self._term_names, self._term_cfgs)):
+        for term_cfg in self._term_cfgs:
             # skip if weight is zero (kind of a micro-optimization)
             if term_cfg.weight == 0.0:
                 continue
             # compute term into the persistent warp buffer (raw, unweighted)
-            # NOTE: Ensure the term defines all entries each step. This prevents stale values
-            # from leaking if a term only conditionally writes to `out`.
-            term_cfg.out.fill_(0.0)
+            # NOTE: `out` is pre-zeroed every step by `_reward_pre_compute_reset`.
             term_cfg.func(self._env, term_cfg.out, **term_cfg.params)
-            # update total reward, episodic sums and step rewards in warp
-            wp.launch(
-                kernel=_accumulate_reward_term,
-                dim=self.num_envs,
-                inputs=[
-                    term_cfg.out,
-                    self._reward_buf,
-                    self._episode_sums[name],
-                    self._step_reward,
-                    int(term_idx),
-                    float(term_cfg.weight),
-                    float(dt),
-                ],
-                device=self.device,
-            )
 
-        return wp.to_torch(self._reward_buf)
+        # update total reward, episodic sums and step rewards in a single kernel launch
+        wp.launch(
+            kernel=_reward_finalize,
+            dim=self.num_envs,
+            inputs=[
+                self._term_outs_wp,
+                self._term_weights_wp,
+                self._reward_wp,
+                self._episode_sums_wp,
+                self._step_reward_wp,
+                float(dt),
+            ],
+            device=self.device,
+        )
+
+        return self._reward_tensor_view
 
     """
     Operations - Term settings.
@@ -273,8 +323,12 @@ class RewardManager(ManagerBase):
         """
         if term_name not in self._term_names:
             raise ValueError(f"Reward term '{term_name}' not found.")
-        # set the configuration
-        self._term_cfgs[self._term_names.index(term_name)] = cfg
+        # set the configuration (preserve the pre-allocated output view)
+        term_idx = self._term_names.index(term_name)
+        cfg.out = self._term_out_views_wp[term_idx]
+        self._term_cfgs[term_idx] = cfg
+        # keep on-device weights in sync (call this to update weights used in compute)
+        self._term_weights_tensor_view[term_idx] = float(cfg.weight)
 
     def get_term_cfg(self, term_name: str) -> RewardTermCfg:
         """Gets the configuration for the specified term.
@@ -305,7 +359,7 @@ class RewardManager(ManagerBase):
             The active terms.
         """
         terms = []
-        step_reward_torch = wp.to_torch(self._step_reward)
+        step_reward_torch = self._step_reward_tensor_view
         for idx, name in enumerate(self._term_names):
             terms.append((name, [step_reward_torch[env_idx, idx].cpu().item()]))
         return terms

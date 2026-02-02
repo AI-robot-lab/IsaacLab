@@ -21,13 +21,13 @@ from collections.abc import Sequence
 from typing import Any
 
 import warp as wp
-from isaaclab_experimental.managers import ActionManager
+from isaaclab_experimental.managers import ActionManager, ObservationManager
 
 from isaaclab.envs.common import VecEnvObs
 from isaaclab.envs.manager_based_env_cfg import ManagerBasedEnvCfg
 from isaaclab.envs.ui import ViewportCameraController
 from isaaclab.envs.utils.io_descriptors import export_articulations_data, export_scene_data
-from isaaclab.managers import EventManager, ObservationManager, RecorderManager
+from isaaclab.managers import EventManager, RecorderManager
 from isaaclab.scene import InteractiveScene
 from isaaclab.sim import SimulationContext
 from isaaclab.sim.utils import use_stage
