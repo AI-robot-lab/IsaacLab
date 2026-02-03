@@ -1,4 +1,4 @@
-# Copyright (c) 2022-2025, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
 # All rights reserved.
 #
 # SPDX-License-Identifier: BSD-3-Clause
@@ -12,13 +12,13 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import warp as wp
+
+# Import mock classes from common test utilities
+from common.mock_newton import MockNewtonArticulationView, MockNewtonModel
 from isaaclab_newton.assets.articulation.articulation_data import ArticulationData
 
 # TODO: Remove this import
 from isaaclab.utils import math as math_utils
-
-# Import mock classes from shared module
-from .mock_interface import MockNewtonArticulationView, MockNewtonModel
 
 # Initialize Warp
 wp.init()
@@ -1161,8 +1161,10 @@ class TestRootComVelW:
     Checks that the returned value is a pointer to the internal data.
     """
 
-    def _setup_method(self, num_instances: int, device: str) -> tuple[ArticulationData, MockNewtonArticulationView]:
-        mock_view = MockNewtonArticulationView(num_instances, 1, 1, device)
+    def _setup_method(
+        self, num_instances: int, device: str, is_fixed_base: bool = False
+    ) -> tuple[ArticulationData, MockNewtonArticulationView]:
+        mock_view = MockNewtonArticulationView(num_instances, 1, 1, device, is_fixed_base=is_fixed_base)
         mock_view.set_mock_data()
 
         articulation_data = ArticulationData(
@@ -1202,6 +1204,13 @@ class TestRootComVelW:
         assert torch.all(
             wp.to_torch(articulation_data.root_com_vel_w) == torch.ones((num_instances, 6), device=device) * 2.0
         )
+
+    @pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+    def test_fixed_articulation_zero_velocity(self, mock_newton_manager, device: str):
+        """Test that the root center of mass velocity is zero for a fixed articulation."""
+        articulation_data, mock_view = self._setup_method(1, device, is_fixed_base=True)
+        # Check that the root center of mass velocity is zero.
+        assert torch.all(wp.to_torch(articulation_data.root_com_vel_w) == torch.zeros((1, 6), device=device))
 
 
 class TestRootState:
@@ -1656,9 +1665,9 @@ class TestBodyComVelW:
     """
 
     def _setup_method(
-        self, num_instances: int, num_bodies: int, device: str
+        self, num_instances: int, num_bodies: int, device: str, is_fixed_base: bool = False
     ) -> tuple[ArticulationData, MockNewtonArticulationView]:
-        mock_view = MockNewtonArticulationView(num_instances, num_bodies, 1, device)
+        mock_view = MockNewtonArticulationView(num_instances, num_bodies, 1, device, is_fixed_base=is_fixed_base)
         mock_view.set_mock_data()
 
         articulation_data = ArticulationData(
@@ -1698,6 +1707,13 @@ class TestBodyComVelW:
         # Check that the internal data has been updated
         expected_twos = torch.ones((num_instances, num_bodies, 6), device=device) * 2.0
         assert torch.all(wp.to_torch(articulation_data.body_com_vel_w) == expected_twos)
+
+    @pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+    def test_fixed_articulation_zero_velocity(self, mock_newton_manager, device: str):
+        """Test that the body center of mass velocity is zero for a fixed articulation."""
+        articulation_data, mock_view = self._setup_method(1, 1, device, is_fixed_base=True)
+        # Check that the root center of mass velocity is zero.
+        assert torch.all(wp.to_torch(articulation_data.body_com_vel_w) == torch.zeros((1, 1, 6), device=device))
 
 
 class TestBodyState:
@@ -2303,12 +2319,9 @@ class TestHeadingW:
             mock_view.set_mock_data(
                 root_transforms=wp.from_torch(root_pose, dtype=wp.transformf),
             )
-            print(articulation_data._sim_bind_root_link_pose_w)
-            print(articulation_data.FORWARD_VEC_B)
             # Compute expected heading: atan2(rotated_forward.y, rotated_forward.x)
             rotated_forward = math_utils.quat_apply(root_pose[:, 3:], forward_vec_b.expand(num_instances, 3))
             expected = torch.atan2(rotated_forward[:, 1], rotated_forward[:, 0])
-            print(f"expected: {expected}")
 
             # Compare the computed value
             assert torch.allclose(wp.to_torch(articulation_data.heading_w), expected, atol=1e-6, rtol=1e-6)
