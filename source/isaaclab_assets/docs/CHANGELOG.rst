@@ -1,6 +1,14 @@
 Changelog
 ---------
 
+0.2.5 (2026-02-03)
+~~~~~~~~~~~~~~~~~~
+
+Added
+^^^^^
+
+* Configuration for Flexiv Rizon 4s robot used for manipulation tasks.
+
 0.2.4 (2025-11-26)
 ~~~~~~~~~~~~~~~~~~
 
