@@ -19,6 +19,7 @@ from isaaclab.envs.mdp.recorders import *  # noqa: F401, F403
 from isaaclab.envs.mdp.terminations import *  # noqa: F401, F403
 
 from .actions import *  # noqa: F401, F403
+from .events import *  # noqa: F401, F403
 
 # Override terms with experimental implementations.
 from .observations import *  # noqa: F401, F403

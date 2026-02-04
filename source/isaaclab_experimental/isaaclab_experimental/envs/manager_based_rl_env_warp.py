@@ -195,10 +195,9 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
         else:
             wp.capture_launch(graph)
 
-    def step_warp_action_process(self) -> None:
+    def step_warp_action_process(self, action_wp: wp.array) -> None:
         """Captured stage: process actions (env-step frequency)."""
-        assert self._action_in_wp is not None
-        self.action_manager.process_action(self._action_in_wp)
+        self.action_manager.process_action(action_wp)
 
     def step_warp_action_apply(self) -> None:
         """Captured stage: apply actions + write to sim (sim-step frequency)."""
@@ -224,6 +223,10 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
         """
         self.obs_buf = self.observation_manager.compute(update_history=update_history)
 
+    def step_warp_event_interval(self, dt: float) -> None:
+        """Captured stage: apply interval events (env-step frequency)."""
+        self.event_manager.apply(mode="interval", dt=dt)
+
     @Timer(name="env_step", msg="Step took:", enable=True, format="us")
     def step(self, action: torch.Tensor) -> VecEnvStepReturn:
         """Execute one time-step of the environment's dynamics and reset terminated environments.
@@ -248,12 +251,13 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
         # NOTE: keep a persistent action input buffer for graph pointer stability.
         # IMPORTANT: Do NOT re-wrap/replace the `wp.array` used by captured graphs each step.
         # Instead, copy the latest actions into the persistent buffer.
-        action_device = action.to(self.device)
-        if action_device.dtype != torch.float32:
-            action_device = action_device.float()
-        if not action_device.is_contiguous():
-            action_device = action_device.contiguous()
-        wp.copy(self._action_in_wp, wp.from_torch(action_device, dtype=wp.float32))
+        with Timer(name="action_preprocess", msg="Action preprocessing took:", enable=True, format="us"):
+            action_device = action.to(self.device)
+            if action_device.dtype != torch.float32:
+                action_device = action_device.float()
+            if not action_device.is_contiguous():
+                action_device = action_device.contiguous()
+            action_wp = wp.from_torch(action_device, dtype=wp.float32)
 
         with Timer(
             name="action_manager.process_action",
@@ -261,7 +265,9 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
             enable=True,
             format="us",
         ):
-            self._wp_capture_or_launch(stage="warp_action_process", calls=[{"fn": self.step_warp_action_process}])
+            self._wp_capture_or_launch(
+                stage="warp_action_process", calls=[{"fn": self.step_warp_action_process, "args": (action_wp,)}]
+            )
 
         self.recorder_manager.record_pre_step()
 
@@ -291,7 +297,13 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
             if self._sim_step_counter % self.cfg.sim.render_interval == 0 and is_rendering:
                 self.sim.render()
             # update buffers at sim dt
-            self.scene.update(dt=self.physics_dt)
+            with Timer(
+                name="scene.update",
+                msg="Scene.update took:",
+                enable=True,
+                format="us",
+            ):
+                self.scene.update(dt=self.physics_dt)
 
         # post-step:
         # -- update env counters (used for curriculum generation)
@@ -323,12 +335,24 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
             self.recorder_manager.record_post_step()
 
         # -- reset envs that terminated/timed-out and log the episode information
-        reset_env_ids = self.reset_buf.nonzero(as_tuple=False).squeeze(-1)
+        with Timer(
+            name="reset_selection",
+            msg="Reset selection took:",
+            enable=True,
+            format="us",
+        ):
+            reset_env_ids = self.reset_buf.nonzero(as_tuple=False).squeeze(-1)
         if len(reset_env_ids) > 0:
             # trigger recorder terms for pre-reset calls
             self.recorder_manager.record_pre_reset(reset_env_ids)
 
-            self._reset_idx(reset_env_ids)
+            with Timer(
+                name="reset_idx",
+                msg="Reset idx took:",
+                enable=True,
+                format="us",
+            ):
+                self._reset_idx(reset_env_ids)
 
             # if sensors are added to the scene, make sure we render to reflect changes in reset
             if self.sim.has_rtx_sensors() and self.cfg.num_rerenders_on_reset > 0:
@@ -349,7 +373,16 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
 
         # -- step interval events
         if "interval" in self.event_manager.available_modes:
-            self.event_manager.apply(mode="interval", dt=self.step_dt)
+            with Timer(
+                name="event_manager.apply_interval",
+                msg="EventManager.apply (interval) took:",
+                enable=True,
+                format="us",
+            ):
+                self._wp_capture_or_launch(
+                    stage="warp_event_interval",
+                    calls=[{"fn": self.step_warp_event_interval, "args": (float(self.step_dt),)}],
+                )
 
         # -- compute observations
         # note: done after reset to get the correct observations for reset envs
@@ -480,45 +513,111 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
             env_ids: List of environment ids which must be reset
         """
         # update the curriculum for environments that need a reset
-        self.curriculum_manager.compute(env_ids=env_ids)
+        with Timer(
+            name="curriculum_manager.compute_reset",
+            msg="CurriculumManager.compute (reset) took:",
+            enable=True,
+            format="us",
+        ):
+            self.curriculum_manager.compute(env_ids=env_ids)
         # reset the internal buffers of the scene elements
-        self.scene.reset(env_ids)
+        with Timer(
+            name="scene.reset",
+            msg="Scene.reset took:",
+            enable=True,
+            format="us",
+        ):
+            self.scene.reset(env_ids)
         # apply events such as randomizations for environments that need a reset
         if "reset" in self.event_manager.available_modes:
             env_step_count = self._sim_step_counter // self.cfg.decimation
-            self.event_manager.apply(mode="reset", env_ids=env_ids, global_env_step_count=env_step_count)
+            with Timer(
+                name="event_manager.apply_reset",
+                msg="EventManager.apply (reset) took:",
+                enable=True,
+                format="us",
+            ):
+                self.event_manager.apply(mode="reset", env_ids=env_ids, global_env_step_count=env_step_count)
 
         # iterate over all managers and reset them
         # this returns a dictionary of information which is stored in the extras
         # note: This is order-sensitive! Certain things need be reset before others.
         self.extras["log"] = dict()
         # -- observation manager
-        info = self.observation_manager.reset(env_ids)
+        with Timer(
+            name="observation_manager.reset",
+            msg="ObservationManager.reset took:",
+            enable=True,
+            format="us",
+        ):
+            info = self.observation_manager.reset(env_ids)
         self.extras["log"].update(info)
         # -- action manager
         # TODO(jichuanh): mask should be natively provided
-        mask = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
-        mask[env_ids] = True
-        mask_wp = wp.from_torch(mask, dtype=wp.bool)
-        info = self.action_manager.reset(mask=mask_wp)
+        with Timer(
+            name="action_manager.reset",
+            msg="ActionManager.reset took:",
+            enable=True,
+            format="us",
+        ):
+            mask = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+            mask[env_ids] = True
+            mask_wp = wp.from_torch(mask, dtype=wp.bool)
+            info = self.action_manager.reset(mask=mask_wp)
         self.extras["log"].update(info)
         # -- rewards manager
-        info = self.reward_manager.reset(env_ids)
+        with Timer(
+            name="reward_manager.reset",
+            msg="RewardManager.reset took:",
+            enable=True,
+            format="us",
+        ):
+            info = self.reward_manager.reset(env_ids)
         self.extras["log"].update(info)
         # -- curriculum manager
-        info = self.curriculum_manager.reset(env_ids)
+        with Timer(
+            name="curriculum_manager.reset",
+            msg="CurriculumManager.reset took:",
+            enable=True,
+            format="us",
+        ):
+            info = self.curriculum_manager.reset(env_ids)
         self.extras["log"].update(info)
         # -- command manager
-        info = self.command_manager.reset(env_ids)
+        with Timer(
+            name="command_manager.reset",
+            msg="CommandManager.reset took:",
+            enable=True,
+            format="us",
+        ):
+            info = self.command_manager.reset(env_ids)
         self.extras["log"].update(info)
         # -- event manager
-        info = self.event_manager.reset(env_ids)
+        with Timer(
+            name="event_manager.reset",
+            msg="EventManager.reset took:",
+            enable=True,
+            format="us",
+        ):
+            info = self.event_manager.reset(env_ids)
         self.extras["log"].update(info)
         # -- termination manager
-        info = self.termination_manager.reset(env_ids)
+        with Timer(
+            name="termination_manager.reset",
+            msg="TerminationManager.reset took:",
+            enable=True,
+            format="us",
+        ):
+            info = self.termination_manager.reset(env_ids)
         self.extras["log"].update(info)
         # -- recorder manager
-        info = self.recorder_manager.reset(env_ids)
+        with Timer(
+            name="recorder_manager.reset",
+            msg="RecorderManager.reset took:",
+            enable=True,
+            format="us",
+        ):
+            info = self.recorder_manager.reset(env_ids)
         self.extras["log"].update(info)
 
         # reset the episode length buffer

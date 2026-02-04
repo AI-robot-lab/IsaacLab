@@ -190,6 +190,11 @@ class EventManager(ManagerBase):
             logger.warning(f"Event mode '{mode}' is not defined. Skipping event.")
             return
 
+        # Ensure SceneEntityCfg params are resolved once the simulation is playing.
+        # EventManager may be constructed before sim start to support prestartup USD randomization.
+        if (not self._is_scene_entities_resolved) and self._env.sim.is_playing():
+            self._resolve_terms_callback(None)
+
         # check if mode is interval and dt is not provided
         if mode == "interval" and dt is None:
             raise ValueError(f"Event mode '{mode}' requires the time-step of the environment.")

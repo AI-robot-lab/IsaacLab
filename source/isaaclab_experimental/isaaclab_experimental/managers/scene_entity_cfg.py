@@ -26,7 +26,9 @@ class SceneEntityCfg(_SceneEntityCfg):
     """
 
     joint_mask: wp.array | None = None
-    joint_ids_wp: wp.array | None = None
+    joint_ids_wp: wp.array | None = (
+        None  # Needed for subset-sized outputs/gathers (len(selected)); mask can't map k→joint/order.
+    )
 
     def resolve(self, scene: InteractiveScene):
         # run the stable resolution first (fills joint_ids/body_ids from names/regex)

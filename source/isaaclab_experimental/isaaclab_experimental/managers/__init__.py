@@ -13,6 +13,7 @@ from isaaclab.managers import *  # noqa: F401,F403
 
 # Override the stable implementation with the experimental fork.
 from .action_manager import ActionManager  # noqa: F401
+from .event_manager import EventManager  # noqa: F401
 from .manager_term_cfg import ObservationTermCfg, RewardTermCfg, TerminationTermCfg  # noqa: F401
 from .observation_manager import ObservationManager  # noqa: F401
 from .reward_manager import RewardManager  # noqa: F401

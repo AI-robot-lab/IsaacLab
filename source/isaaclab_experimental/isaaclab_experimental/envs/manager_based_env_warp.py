@@ -21,13 +21,13 @@ from collections.abc import Sequence
 from typing import Any
 
 import warp as wp
-from isaaclab_experimental.managers import ActionManager, ObservationManager
+from isaaclab_experimental.managers import ActionManager, EventManager, ObservationManager
 
 from isaaclab.envs.common import VecEnvObs
 from isaaclab.envs.manager_based_env_cfg import ManagerBasedEnvCfg
 from isaaclab.envs.ui import ViewportCameraController
 from isaaclab.envs.utils.io_descriptors import export_articulations_data, export_scene_data
-from isaaclab.managers import EventManager, RecorderManager
+from isaaclab.managers import RecorderManager
 from isaaclab.scene import InteractiveScene
 from isaaclab.sim import SimulationContext
 from isaaclab.sim.utils import use_stage
@@ -37,6 +37,26 @@ from isaaclab.utils.timer import Timer
 
 # import logger
 logger = logging.getLogger(__name__)
+
+
+@wp.kernel
+def initialize_rng_state(
+    # input
+    seed: wp.int32,
+    # output
+    state: wp.array(dtype=wp.uint32),
+):
+    env_id = wp.tid()
+    state[env_id] = wp.rand_init(seed, wp.int32(env_id))
+
+
+@wp.kernel
+def _generate_env_mask_from_ids_int32(
+    mask: wp.array(dtype=wp.bool),
+    env_ids: wp.array(dtype=wp.int32),
+):
+    i = wp.tid()
+    mask[env_ids[i]] = True
 
 
 class ManagerBasedEnvWarp:
@@ -114,6 +134,21 @@ class ManagerBasedEnvWarp:
                 self.scene = InteractiveScene(self.cfg.scene)
                 # attach_stage_to_usd_context()
         print("[INFO]: Scene manager: ", self.scene)
+
+        # Shared per-env Warp RNG state (accessible to all managers/terms via `env`).
+        # This is a single stream per env (no lookup) and is initialized once when `num_envs` is known.
+        self.rng_state_wp = wp.zeros((self.num_envs,), dtype=wp.uint32, device=self.device)
+        seed_val = int(self.cfg.seed) if self.cfg.seed is not None else -1
+        wp.launch(
+            kernel=initialize_rng_state,
+            dim=self.num_envs,
+            inputs=[seed_val, self.rng_state_wp],
+            device=self.device,
+        )
+
+        # Pre-allocated env masks (shared across managers/terms via `env`).
+        self.ALL_ENV_MASK = wp.ones((self.num_envs,), dtype=wp.bool, device=self.device)
+        self.ENV_MASK = wp.zeros((self.num_envs,), dtype=wp.bool, device=self.device)
 
         # set up camera viewport controller
         # viewport is not available in other rendering modes so the function will throw a warning
@@ -220,6 +255,88 @@ class ManagerBasedEnvWarp:
     def device(self):
         """The device on which the environment is running."""
         return self.sim.device
+
+    def resolve_env_mask(
+        self,
+        *,
+        env_ids: Sequence[int] | slice | wp.array | torch.Tensor | None = None,
+        env_mask: wp.array | torch.Tensor | None = None,
+    ) -> wp.array:
+        """Resolve environment ids/mask into a Warp boolean mask of shape ``(num_envs,)``.
+
+        Notes:
+        - Uses pre-allocated masks (`ALL_ENV_MASK`, `ENV_MASK`) to avoid allocations.
+        - Not thread-safe / re-entrant (intended for the manager-based execution model).
+        """
+        # --- Normalize mask (direct mask inputs) ---
+        # If an explicit mask is provided, normalize and return it.
+        if env_mask is not None:
+            if isinstance(env_mask, wp.array):
+                return env_mask
+            if isinstance(env_mask, torch.Tensor):
+                if env_mask.dtype != torch.bool:
+                    env_mask = env_mask.to(dtype=torch.bool)
+                if str(env_mask.device) != self.device:
+                    env_mask = env_mask.to(self.device)
+                return wp.from_torch(env_mask, dtype=wp.bool)
+            raise TypeError(f"Unsupported env_mask type: {type(env_mask)}")
+
+        # Fast path: all envs.
+        if env_ids is None or (isinstance(env_ids, slice) and env_ids == slice(None)):
+            return self.ALL_ENV_MASK
+
+        # --- Prepare id list (normalize env_ids into indices) ---
+        # Normalize slice ids into explicit indices.
+        if isinstance(env_ids, slice):
+            start, stop, step = env_ids.indices(self.num_envs)
+            env_ids = list(range(start, stop, step))
+        # Normalize python sequences into a concrete list early (keeps control-flow linear).
+        elif not isinstance(env_ids, (torch.Tensor, wp.array)):
+            env_ids = list(env_ids)
+
+        # --- Resolve mask (ids -> ENV_MASK) ---
+        # Populate scratch mask.
+        self.ENV_MASK.fill_(False)
+
+        # ids provided as torch tensor
+        if isinstance(env_ids, torch.Tensor):
+            if env_ids.numel() == 0:
+                return self.ENV_MASK
+            if str(env_ids.device) != self.device:
+                env_ids = env_ids.to(self.device)
+            if env_ids.dtype != torch.int32:
+                env_ids = env_ids.to(dtype=torch.int32)
+            if not env_ids.is_contiguous():
+                env_ids = env_ids.contiguous()
+            ids_wp = wp.from_torch(env_ids, dtype=wp.int32)
+            wp.launch(
+                kernel=_generate_env_mask_from_ids_int32,
+                dim=ids_wp.shape[0],
+                inputs=[self.ENV_MASK, ids_wp],
+                device=self.device,
+            )
+            return self.ENV_MASK
+
+        # ids provided as Warp array
+        if isinstance(env_ids, wp.array):
+            if env_ids.dtype == wp.int32:
+                if env_ids.shape[0] == 0:
+                    return self.ENV_MASK
+                wp.launch(
+                    kernel=_generate_env_mask_from_ids_int32,
+                    dim=env_ids.shape[0],
+                    inputs=[self.ENV_MASK, env_ids],
+                    device=self.device,
+                )
+                return self.ENV_MASK
+            raise TypeError(
+                f"Unsupported wp.array dtype for env_ids: {env_ids.dtype}. Expected wp.int32 indices or wp.bool mask."
+            )
+
+        # ids provided as python sequence (already normalized to list above)
+        if len(env_ids) == 0:
+            return self.ENV_MASK
+        raise ValueError(f"Unsupported env_ids type: {type(env_ids)}")
 
     @property
     def get_IO_descriptors(self):
@@ -341,7 +458,16 @@ class ManagerBasedEnvWarp:
 
         # set the seed
         if seed is not None:
-            self.seed(seed)
+            used_seed = self.seed(seed)
+            # keep cfg seed in sync for downstream users
+            self.cfg.seed = used_seed
+            # re-initialize per-env Warp RNG state without reallocating (stable pointer for capture)
+            wp.launch(
+                kernel=initialize_rng_state,
+                dim=self.num_envs,
+                inputs=[int(used_seed), self.rng_state_wp],
+                device=self.device,
+            )
 
         # reset state of scene
         self._reset_idx(env_ids)

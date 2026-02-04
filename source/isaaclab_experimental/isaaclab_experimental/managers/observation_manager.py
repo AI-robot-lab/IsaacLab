@@ -21,6 +21,7 @@ Scope: minimal support to run the experimental manager-based Cartpole task (poli
 
 from __future__ import annotations
 
+import inspect
 import torch
 from collections.abc import Sequence
 from prettytable import PrettyTable
@@ -31,6 +32,7 @@ import warp as wp
 from isaaclab.managers.manager_base import ManagerBase, ManagerTermBase
 
 from .manager_term_cfg import ObservationGroupCfg, ObservationTermCfg
+from .scene_entity_cfg import SceneEntityCfg
 
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedEnv
@@ -339,10 +341,17 @@ class ObservationManager(ManagerBase):
         # try explicit param first
         asset_cfg = term_cfg.params.get("asset_cfg")
         if asset_cfg is None:
-            raise RuntimeError(
-                f"Unable to infer term dim for '{getattr(term_cfg.func, '__name__', term_cfg.func)}': missing"
-                " asset_cfg."
-            )
+            # TODO(jichuanh): This is a hack to get the default asset configuration.
+            # Fall back to the callable's default value (common: SceneEntityCfg("robot")).
+            try:
+                func = term_cfg.func.__call__ if isinstance(term_cfg.func, ManagerTermBase) else term_cfg.func
+                asset_param = inspect.signature(func).parameters.get("asset_cfg")
+                if asset_param is not None and asset_param.default is not inspect.Parameter.empty:
+                    asset_cfg = asset_param.default
+            except (TypeError, ValueError):
+                asset_cfg = None
+            if asset_cfg is None:
+                asset_cfg = SceneEntityCfg("robot")
         # resolve selection
         asset = self._env.scene[asset_cfg.name]
         joint_ids_wp = getattr(asset_cfg, "joint_ids_wp", None)
