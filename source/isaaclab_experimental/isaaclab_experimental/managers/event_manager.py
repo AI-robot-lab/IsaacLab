@@ -131,7 +131,7 @@ def _reset_compute_valid_mask(
     last_triggered_step: wp.array(dtype=wp.int32),
     triggered_once: wp.array(dtype=wp.bool),
     out_mask: wp.array(dtype=wp.bool),
-    global_step_count: wp.int32,
+    global_step_count: wp.array(dtype=wp.int32),
     min_step_count: wp.int32,
 ):
     env_id = wp.tid()
@@ -139,21 +139,22 @@ def _reset_compute_valid_mask(
         out_mask[env_id] = False
         return
 
+    step = global_step_count[0]
     if min_step_count == wp.int32(0):
         out_mask[env_id] = True
-        last_triggered_step[env_id] = global_step_count
+        last_triggered_step[env_id] = step
         triggered_once[env_id] = True
         return
 
     last = last_triggered_step[env_id]
     once = triggered_once[env_id]
-    steps_since = global_step_count - last
+    steps_since = step - last
     valid = steps_since >= min_step_count
     # Trigger at least once at the start (matching stable behavior).
     valid = valid or ((last == wp.int32(0)) and (not once))
     out_mask[env_id] = valid
     if valid:
-        last_triggered_step[env_id] = global_step_count
+        last_triggered_step[env_id] = step
         triggered_once[env_id] = True
 
 
@@ -235,7 +236,16 @@ class EventManager(ManagerBase):
                 return self._mode_term_cfgs[mode][terms.index(term_name)]
         raise ValueError(f"Event term '{term_name}' not found.")
 
-    def reset(self, env_ids: Sequence[int] | slice | torch.Tensor | wp.array | None = None) -> dict[str, float]:
+    def reset(
+        self,
+        env_ids: Sequence[int] | slice | torch.Tensor | wp.array | None = None,
+        *,
+        env_mask: wp.array | torch.Tensor | None = None,
+    ) -> dict[str, float]:
+        # exactly one selector (ids vs mask)
+        if env_ids is not None and env_mask is not None:
+            raise ValueError("EventManager.reset expects exactly one of 'env_ids' or 'env_mask'.")
+
         # reset class terms (stable behavior)
         for mode_cfg in self._mode_class_term_cfgs.values():
             for term_cfg in mode_cfg:
@@ -245,7 +255,7 @@ class EventManager(ManagerBase):
         if "interval" in self._mode_term_cfgs:
             # shared per-env RNG state (provided by env)
             assert self._env.rng_state_wp is not None
-            env_mask_wp = self._env.resolve_env_mask(env_ids=env_ids)
+            env_mask_wp = self._env.resolve_env_mask(env_ids=env_ids, env_mask=env_mask)
             for i, term_cfg in enumerate(self._mode_term_cfgs["interval"]):
                 if term_cfg.is_global_time:
                     continue
@@ -268,6 +278,8 @@ class EventManager(ManagerBase):
         self,
         mode: str,
         env_ids: Sequence[int] | slice | torch.Tensor | wp.array | None = None,
+        *,
+        env_mask: wp.array | torch.Tensor | None = None,
         dt: float | None = None,
         global_env_step_count: int | None = None,
     ):
@@ -287,13 +299,24 @@ class EventManager(ManagerBase):
                 raise ValueError(
                     f"Event mode '{mode}' does not require environment indices. This is an undefined behavior."
                 )
+            if env_mask is not None:
+                raise ValueError(f"Event mode '{mode}' does not accept an env mask.")
             self._apply_interval(float(dt))
             return
 
         if mode == "reset":
-            if global_env_step_count is None:
-                raise ValueError(f"Event mode '{mode}' requires the total number of environment steps to be provided.")
-            self._apply_reset(env_ids, int(global_env_step_count))
+            # Make mask vs ids explicit: exactly one selector.
+            if env_ids is not None and env_mask is not None:
+                raise ValueError("EventManager.apply(mode='reset') expects exactly one of 'env_ids' or 'env_mask'.")
+
+            # Optional compatibility path for non-captured use: allow updating the device scalar here.
+            # NOTE: When calling within a captured stage, Python does not re-run on replay; update
+            # `env.global_env_step_count_wp` outside capture before launching captured reset stages.
+            if global_env_step_count is not None:
+                assert hasattr(self._env, "global_env_step_count_wp")
+                self._env.global_env_step_count_wp.fill_(int(global_env_step_count))
+
+            self._apply_reset(env_ids=env_ids, env_mask=env_mask)
             return
 
         # other modes keep the stable convention (env_ids forwarded)
@@ -341,11 +364,19 @@ class EventManager(ManagerBase):
                 term_cfg.func(self._env, scratch_mask_wp, **term_cfg.params)
 
     def _apply_reset(
-        self, env_ids: Sequence[int] | slice | torch.Tensor | wp.array | None, global_env_step_count: int
+        self,
+        *,
+        env_ids: Sequence[int] | slice | torch.Tensor | wp.array | None,
+        env_mask: wp.array | torch.Tensor | None,
     ) -> None:
         assert self._scratch_term_mask_wp is not None
 
-        env_mask_wp = self._env.resolve_env_mask(env_ids=env_ids)
+        # exactly one selector (ids vs mask)
+        if env_ids is not None and env_mask is not None:
+            raise ValueError("EventManager._apply_reset expects exactly one of 'env_ids' or 'env_mask'.")
+
+        env_mask_wp = self._env.resolve_env_mask(env_ids=env_ids, env_mask=env_mask)
+        assert hasattr(self._env, "global_env_step_count_wp")
 
         # iterate over all the reset terms
         for index, term_cfg in enumerate(self._mode_term_cfgs["reset"]):
@@ -358,7 +389,7 @@ class EventManager(ManagerBase):
                     self._reset_term_last_triggered_step_wp[index],
                     self._reset_term_triggered_once_wp[index],
                     self._scratch_term_mask_wp,
-                    int(global_env_step_count),
+                    self._env.global_env_step_count_wp,
                     int(min_step_count),
                 ],
                 device=self.device,

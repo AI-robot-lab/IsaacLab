@@ -150,6 +150,17 @@ class ManagerBasedEnvWarp:
         self.ALL_ENV_MASK = wp.ones((self.num_envs,), dtype=wp.bool, device=self.device)
         self.ENV_MASK = wp.zeros((self.num_envs,), dtype=wp.bool, device=self.device)
 
+        # Persistent global environment step counter on device.
+        #
+        # Why this exists:
+        # - CUDA graph replay does not re-run Python, so dynamic scalars must be read from persistent device buffers.
+        # - Reset-time event gating (e.g. min steps between reset) must observe the *current* env-step count.
+        #
+        # Contract:
+        # - This is a scalar array of shape (1,) on the env device.
+        # - The env orchestrator updates it outside captured scopes before launching captured reset stages.
+        self.global_env_step_count_wp = wp.zeros((1,), dtype=wp.int32, device=self.device)
+
         # set up camera viewport controller
         # viewport is not available in other rendering modes so the function will throw a warning
         # FIXME: This needs to be fixed in the future when we unify the UI functionalities even for
@@ -289,10 +300,10 @@ class ManagerBasedEnvWarp:
         # Normalize slice ids into explicit indices.
         if isinstance(env_ids, slice):
             start, stop, step = env_ids.indices(self.num_envs)
-            env_ids = list(range(start, stop, step))
-        # Normalize python sequences into a concrete list early (keeps control-flow linear).
+            env_ids = torch.arange(start, stop, step, device=self.device, dtype=torch.int32)
+        # Normalize python sequences into a torch tensor early.
         elif not isinstance(env_ids, (torch.Tensor, wp.array)):
-            env_ids = list(env_ids)
+            env_ids = torch.tensor(list(env_ids), device=self.device, dtype=torch.int32)
 
         # --- Resolve mask (ids -> ENV_MASK) ---
         # Populate scratch mask.
@@ -330,12 +341,10 @@ class ManagerBasedEnvWarp:
                 )
                 return self.ENV_MASK
             raise TypeError(
-                f"Unsupported wp.array dtype for env_ids: {env_ids.dtype}. Expected wp.int32 indices or wp.bool mask."
+                f"Unsupported wp.array dtype for env_ids: {env_ids.dtype}. Expected wp.int32 indices. "
+                "For boolean selection, pass `env_mask=...`."
             )
 
-        # ids provided as python sequence (already normalized to list above)
-        if len(env_ids) == 0:
-            return self.ENV_MASK
         raise ValueError(f"Unsupported env_ids type: {type(env_ids)}")
 
     @property

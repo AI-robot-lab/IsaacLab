@@ -206,7 +206,7 @@ class ObservationManager(ManagerBase):
                 formatted_data[group_name].append(formatted_item)
         return formatted_data
 
-    def reset(self, env_ids: Sequence[int] | None = None) -> dict[str, float]:
+    def reset(self, env_ids: Sequence[int] | None = None, env_mask: wp.array | None = None) -> dict[str, float]:
         # No stateful terms/history yet in the minimal Warp-first manager.
         return {}
 

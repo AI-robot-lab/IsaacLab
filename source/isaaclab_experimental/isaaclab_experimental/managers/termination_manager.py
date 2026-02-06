@@ -88,6 +88,46 @@ def _termination_finalize(
             last_episode_dones[env_id, term_idx] = term_dones[env_id, term_idx]
 
 
+@wp.kernel
+def _mask_reset_count_and_sums(
+    # input
+    env_mask: wp.array(dtype=wp.bool),
+    last_episode_dones: wp.array(dtype=wp.bool, ndim=2),
+    # input/output
+    out_count: wp.array(dtype=wp.int32),
+    out_sums: wp.array(dtype=wp.int32),
+):
+    """Accumulate selected-env per-term counts and selected-env count.
+
+    Notes:
+    - `out_count` is a scalar array of shape (1,).
+    - `out_sums` has shape (num_terms,).
+    """
+    env_id = wp.tid()
+    if env_mask[env_id]:
+        wp.atomic_add(out_count, 0, wp.int32(1))
+        for term_idx in range(last_episode_dones.shape[1]):
+            if last_episode_dones[env_id, term_idx]:
+                wp.atomic_add(out_sums, term_idx, wp.int32(1))
+
+
+@wp.kernel
+def _mask_reset_finalize_means(
+    # input
+    count: wp.array(dtype=wp.int32),
+    sums: wp.array(dtype=wp.int32),
+    # output
+    out_means: wp.array(dtype=wp.float32),
+):
+    """Compute per-term means = sums / count (zero-safe)."""
+    term_idx = wp.tid()
+    n = count[0]
+    if n > 0:
+        out_means[term_idx] = wp.float32(sums[term_idx]) / wp.float32(n)
+    else:
+        out_means[term_idx] = wp.float32(0.0)
+
+
 class TerminationManager(ManagerBase):
     """Manager for computing done signals for a given world (Warp-first).
 
@@ -149,6 +189,17 @@ class TerminationManager(ManagerBase):
         self._terminated_tensor_view = wp.to_torch(self._terminated_wp)
         self._dones_tensor_view = wp.to_torch(self._dones_wp)
 
+        # Persistent buffers for reset-time logging (mask-based; torch-free).
+        self._mask_reset_count_wp = wp.zeros((1,), dtype=wp.int32, device=self.device)
+        self._mask_reset_sums_wp = wp.zeros((num_terms,), dtype=wp.int32, device=self.device)
+        self._mask_reset_means_wp = wp.zeros((num_terms,), dtype=wp.float32, device=self.device)
+        self._mask_reset_means_torch_view = wp.to_torch(self._mask_reset_means_wp)
+        # Pre-allocated extras dict with stable torch views.
+        self.episode_termination_extras: dict[str, torch.Tensor] = {
+            f"Episode_Termination/{term_name}": self._mask_reset_means_torch_view[i]
+            for i, term_name in enumerate(self._term_names)
+        }
+
     def __str__(self) -> str:
         """Returns: A string representation for termination manager."""
         msg = f"<TerminationManager> contains {len(self._term_names)} active terms.\n"
@@ -196,28 +247,52 @@ class TerminationManager(ManagerBase):
     Operations.
     """
 
-    def reset(self, env_ids: Sequence[int] | None = None) -> dict[str, torch.Tensor]:
-        """Returns the episodic counts of individual termination terms.
+    def reset(self, *, env_mask: wp.array) -> dict[str, torch.Tensor]:
+        """Return per-term termination frequencies (means) for selected envs and reset term state.
 
-        This mirrors the stable API and is intended to be called outside CUDA graph capture.
+        Capturable contract:
+        - Selection is **mask-only**: `env_mask` must be a Warp boolean mask (shape ``(num_envs,)``).
+        - No torch math / reductions or allocations inside reset: stats are computed via Warp kernels into persistent buffers.
+
+        Args:
+            env_mask: Warp boolean mask selecting envs to include in logging/reset.
+
+        Returns:
+            A dictionary mapping ``Episode_Termination/<term_name>`` to stable torch views of scalar buffers.
         """
-        # resolve environment ids
-        if env_ids is None:
-            env_ids = slice(None)
+        if not isinstance(env_mask, wp.array):
+            raise TypeError(f"env_mask must be a wp.array (got {type(env_mask)}).")
+        if env_mask.dtype != wp.bool:
+            raise TypeError(f"env_mask must have dtype wp.bool (got {env_mask.dtype}).")
+        if env_mask.shape[0] != self.num_envs:
+            raise ValueError(f"env_mask must have shape ({self.num_envs},) (got {env_mask.shape}).")
 
-        extras = {}
-        # mean(done) per term over envs (same behavior as stable manager)
-        last_episode_done_stats = self._last_episode_dones_tensor_view.float().mean(dim=0)
-        for i, key in enumerate(self._term_names):
-            extras["Episode_Termination/" + key] = last_episode_done_stats[i].item()
+        # --- Compute stats (Warp kernels; fixed shapes; persistent outputs) ---
+        self._mask_reset_count_wp.zero_()
+        self._mask_reset_sums_wp.fill_(0)
 
-        # reset all the class-based terms (if any)
+        wp.launch(
+            kernel=_mask_reset_count_and_sums,
+            dim=self.num_envs,
+            inputs=[env_mask, self._last_episode_dones_wp, self._mask_reset_count_wp, self._mask_reset_sums_wp],
+            device=self.device,
+        )
+        if self._mask_reset_means_wp.shape[0] > 0:
+            wp.launch(
+                kernel=_mask_reset_finalize_means,
+                dim=self._mask_reset_means_wp.shape[0],
+                inputs=[self._mask_reset_count_wp, self._mask_reset_sums_wp, self._mask_reset_means_wp],
+                device=self.device,
+            )
+
+        # --- Reset all the class-based terms (if any) ---
         for term_cfg in self._class_term_cfgs:
-            term_cfg.func.reset(env_ids=env_ids)
+            # Mask-based reset required for capture-friendly subset operations.
+            term_cfg.func.reset(env_mask=env_mask)
 
-        return extras
+        return self.episode_termination_extras
 
-    def compute(self) -> torch.Tensor:
+    def compute(self) -> wp.array:
         """Computes the termination signal as union of individual terms.
 
         Returns:
@@ -250,7 +325,7 @@ class TerminationManager(ManagerBase):
             device=self.device,
         )
 
-        return self._dones_tensor_view
+        return self._dones_wp
 
     def get_term(self, name: str) -> torch.Tensor:
         """Returns the termination term value at current step with the specified name.

@@ -27,29 +27,66 @@ if TYPE_CHECKING:
 
 
 @wp.kernel
-def _sum_scaled_selected(
-    values: wp.array(dtype=wp.float32), env_ids: wp.array(dtype=wp.int64), out: wp.array(dtype=wp.float32), scale: float
+def _mask_reset_init_counts(
+    # input
+    env_mask: wp.array(dtype=wp.bool),
+    # input/output
+    count: wp.array(dtype=wp.int32),
 ):
-    i = wp.tid()
-    idx = wp.int32(env_ids[i])
-    wp.atomic_add(out, 0, values[idx] * scale)
+    """Count how many envs are selected by `env_mask`.
+
+    Uses atomic adds into a scalar buffer (shape (1,)).
+    """
+    env_id = wp.tid()
+    if env_mask[env_id]:
+        wp.atomic_add(count, 0, wp.int32(1))
 
 
 @wp.kernel
-def _zero_selected(values: wp.array(dtype=wp.float32), env_ids: wp.array(dtype=wp.int64)):
-    i = wp.tid()
-    idx = wp.int32(env_ids[i])
-    values[idx] = 0.0
+def _mask_reset_compute_scale(
+    # input
+    count: wp.array(dtype=wp.int32),
+    inv_max_episode_length_s: wp.float32,
+    # output
+    out_scale: wp.array(dtype=wp.float32),
+):
+    """Compute scale = 1 / (count * max_episode_length_s) with zero-safe behavior."""
+    n = count[0]
+    if n > 0:
+        out_scale[0] = (wp.float32(1.0) / wp.float32(n)) * inv_max_episode_length_s
+    else:
+        out_scale[0] = wp.float32(0.0)
+
+
+@wp.kernel
+def _mask_sum_scaled_and_reset(
+    # input
+    env_mask: wp.array(dtype=wp.bool),
+    scale: wp.array(dtype=wp.float32),
+    # input/output
+    values: wp.array(dtype=wp.float32),
+    out: wp.array(dtype=wp.float32),
+):
+    """Accumulate sum(values[env] * scale) over selected envs and reset values for selected envs."""
+    env_id = wp.tid()
+    if env_mask[env_id]:
+        # atomic add since multiple threads write to scalar out
+        wp.atomic_add(out, 0, values[env_id] * scale[0])
+        # reset episodic sum for next episode
+        values[env_id] = 0.0
 
 
 @wp.kernel
 def _reward_finalize(
+    # input
     term_outs: wp.array(dtype=wp.float32, ndim=2),
     term_weights: wp.array(dtype=wp.float32),
-    reward_buf: wp.array(dtype=wp.float32),
-    episode_sums: wp.array(dtype=wp.float32, ndim=2),
-    step_reward: wp.array(dtype=wp.float32, ndim=2),
     dt: float,
+    # input/output
+    episode_sums: wp.array(dtype=wp.float32, ndim=2),
+    # output
+    reward_buf: wp.array(dtype=wp.float32),
+    step_reward: wp.array(dtype=wp.float32, ndim=2),
 ):
     env_id = wp.tid()
 
@@ -70,6 +107,7 @@ def _reward_finalize(
 
 @wp.kernel
 def _reward_pre_compute_reset(
+    # output
     reward_buf: wp.array(dtype=wp.float32),
     step_reward: wp.array(dtype=wp.float32, ndim=2),
     term_outs: wp.array(dtype=wp.float32, ndim=2),
@@ -172,18 +210,27 @@ class RewardManager(ManagerBase):
             [float(term_cfg.weight) for term_cfg in self._term_cfgs], dtype=wp.float32, device=self.device
         )
 
-        # persistent "all env ids" buffer for reset() reductions (warp buffer)
-        self._all_env_ids_wp = wp.array(list(range(self.num_envs)), dtype=wp.int64, device=self.device)
-
         # per-term scalar buffers used for reset-time logging (warp buffers)
         self._episode_sum_avg_wp = {}
         for term_name in self._term_names:
             self._episode_sum_avg_wp[term_name] = wp.zeros((1,), dtype=wp.float32, device=self.device)
 
+        # Pre-allocated extras dict with stable torch views into the scalar buffers.
+        # This allows CUDA-graph-friendly reset paths: captured code updates the wp buffers,
+        # and the torch views reflect the updated values without Python dict mutation.
+        self.episode_reward_extras: dict[str, torch.Tensor] = {
+            f"Episode_Reward/{term_name}": wp.to_torch(self._episode_sum_avg_wp[term_name])
+            for term_name in self._term_names
+        }
+
         # persistent torch tensor views (helpful for CUDA graph capture)
         self._reward_tensor_view = wp.to_torch(self._reward_wp)
         self._step_reward_tensor_view = wp.to_torch(self._step_reward_wp)
         self._term_weights_tensor_view = wp.to_torch(self._term_weights_wp)
+
+        # persistent scalar buffers for mask-based reset logging
+        self._mask_reset_count_wp = wp.zeros((1,), dtype=wp.int32, device=self.device)
+        self._mask_reset_scale_wp = wp.zeros((1,), dtype=wp.float32, device=self.device)
 
     def __str__(self) -> str:
         """Returns: A string representation for reward manager."""
@@ -218,48 +265,69 @@ class RewardManager(ManagerBase):
     Operations.
     """
 
-    def reset(self, env_ids: Sequence[int] | None = None) -> dict[str, torch.Tensor]:
-        """Returns the episodic sum of individual reward terms.
+    def reset(self, env_mask: wp.array) -> dict[str, torch.Tensor]:
+        """Return per-term episodic average rewards for selected envs.
+
+        Design intent:
+        - **Mask-only** selection (no env-id lists).
+        - **CUDA-graph-friendly**: fixed launch dims, no torch ops, no allocations.
+        - Results are written into persistent Warp scalar buffers exposed via `episode_reward_extras`.
 
         Args:
-            env_ids: The environment ids for which the episodic sum of
-                individual reward terms is to be returned. Defaults to all the environment ids.
+            env_mask: Warp boolean mask of shape ``(num_envs,)`` selecting envs to log/reset.
 
         Returns:
-            Dictionary of episodic sum of individual reward terms.
+            Pre-allocated dictionary mapping ``Episode_Reward/<term_name>`` to torch views of scalar buffers.
         """
-        extras = {}
+        if not isinstance(env_mask, wp.array):
+            raise TypeError(f"env_mask must be a wp.array (got {type(env_mask)}).")
+        if env_mask.dtype != wp.bool:
+            raise TypeError(f"env_mask must have dtype wp.bool (got {env_mask.dtype}).")
+        if env_mask.shape[0] != self.num_envs:
+            raise ValueError(f"env_mask must have shape ({self.num_envs},) (got {env_mask.shape}).")
 
-        # resolve env_ids into a warp array view (int64 to match torch nonzero dtype)
-        if env_ids is None:
-            env_ids_wp = self._all_env_ids_wp
-            num_ids = self.num_envs
-        elif isinstance(env_ids, torch.Tensor):
-            env_ids_wp = wp.from_torch(env_ids, dtype=wp.int64)
-            num_ids = int(env_ids.numel())
-        else:
-            env_ids_wp = wp.array(env_ids, dtype=wp.int64, device=self.device)
-            num_ids = len(env_ids)
+        # compute count and scale (device-side scalars)
+        # num set envs
+        self._mask_reset_count_wp.zero_()
+        wp.launch(
+            kernel=_mask_reset_init_counts,
+            dim=self.num_envs,
+            inputs=[env_mask, self._mask_reset_count_wp],
+            device=self.device,
+        )
+        wp.launch(
+            kernel=_mask_reset_compute_scale,
+            dim=1,
+            inputs=[
+                self._mask_reset_count_wp,
+                float(1.0 / self._env.max_episode_length_s),
+                self._mask_reset_scale_wp,
+            ],
+            device=self.device,
+        )
 
-        # compute and reset episodic sums
-        for key, episode_sum in self._episode_sum_views_wp.items():
-            avg_scalar = self._episode_sum_avg_wp[key]
+        # compute and reset episodic sums per term
+        for term_name, episode_sum in self._episode_sum_views_wp.items():
+            avg_scalar = self._episode_sum_avg_wp[term_name]
             avg_scalar.zero_()
-            scale = 1.0 / (num_ids * self._env.max_episode_length_s)
             wp.launch(
-                kernel=_sum_scaled_selected,
-                dim=num_ids,
-                inputs=[episode_sum, env_ids_wp, avg_scalar, scale],
+                kernel=_mask_sum_scaled_and_reset,
+                dim=self.num_envs,
+                inputs=[env_mask, self._mask_reset_scale_wp, episode_sum, avg_scalar],
                 device=self.device,
             )
-            wp.launch(kernel=_zero_selected, dim=num_ids, inputs=[episode_sum, env_ids_wp], device=self.device)
 
-            extras["Episode_Reward/" + key] = wp.to_torch(avg_scalar)
-        # reset all the reward terms
+        # reset all class-based terms (mask-based only; no torch ids conversion)
         for term_cfg in self._class_term_cfgs:
-            term_cfg.func.reset(env_ids=env_ids)
-        # return logged information
-        return extras
+            try:
+                term_cfg.func.reset(env_mask=env_mask)
+            except TypeError as e:
+                raise RuntimeError(
+                    f"Reward term '{term_cfg.func.__class__.__name__}' does not support mask-based reset. "
+                    "Implement `reset(env_mask: wp.array)` for this term to use captured reset."
+                ) from e
+
+        return self.episode_reward_extras
 
     def compute(self, dt: float) -> torch.Tensor:
         """Computes the reward signal as a weighted sum of individual terms.
@@ -297,10 +365,10 @@ class RewardManager(ManagerBase):
             inputs=[
                 self._term_outs_wp,
                 self._term_weights_wp,
-                self._reward_wp,
-                self._episode_sums_wp,
-                self._step_reward_wp,
                 float(dt),
+                self._episode_sums_wp,
+                self._reward_wp,
+                self._step_reward_wp,
             ],
             device=self.device,
         )

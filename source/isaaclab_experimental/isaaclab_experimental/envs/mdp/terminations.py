@@ -37,11 +37,10 @@ def _time_out_kernel(episode_length: wp.array(dtype=wp.int64), max_episode_lengt
 
 def time_out(env: ManagerBasedRLEnv, out) -> None:
     """Terminate the episode when episode length exceeds the maximum episode length."""
-    episode_length_wp = wp.from_torch(env.episode_length_buf, dtype=wp.int64)
     wp.launch(
         kernel=_time_out_kernel,
         dim=env.num_envs,
-        inputs=[episode_length_wp, env.max_episode_length, out],
+        inputs=[env._episode_length_wp, env.max_episode_length, out],
         device=env.device,
     )
 

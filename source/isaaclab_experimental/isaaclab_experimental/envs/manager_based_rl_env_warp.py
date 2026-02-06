@@ -32,6 +32,13 @@ from isaaclab.utils.timer import Timer
 from .manager_based_env_warp import ManagerBasedEnvWarp
 
 
+@wp.kernel
+def _zero_masked_int64(mask: wp.array(dtype=wp.bool), data: wp.array(dtype=wp.int64)):
+    i = wp.tid()
+    if mask[i]:
+        data[i] = wp.int64(0)
+
+
 class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
     """The superclass for the manager-based workflow reinforcement learning-based environments.
 
@@ -84,8 +91,10 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
         # -- counter for curriculum
         self.common_step_counter = 0
 
+        # Warp view of episode length torch buffer for mask-based reset.
+        self._episode_length_wp = wp.zeros(cfg.scene.num_envs, dtype=wp.int64, device=cfg.sim.device)
         # initialize the episode length buffer BEFORE loading the managers to use it in mdp functions.
-        self.episode_length_buf = torch.zeros(cfg.scene.num_envs, device=cfg.sim.device, dtype=torch.long)
+        self.episode_length_buf = wp.to_torch(self._episode_length_wp)
 
         # initialize the base class to setup the scene.
         super().__init__(cfg=cfg)
@@ -138,6 +147,11 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
         # -- termination manager
         self.termination_manager = TerminationManager(self.cfg.terminations, self)
         print("[INFO] Termination Manager: ", self.termination_manager)
+
+        # The termination manager provides a persistent Warp boolean mask buffer (`dones`) used for reset selection.
+        # We keep a direct reference to it so reset stages always use this stable pointer.
+        self.reset_buf = wp.zeros(self.num_envs, dtype=wp.bool, device=self.device)
+
         # -- reward manager (experimental fork; Warp-compatible rewards)
         self.reward_manager = RewardManager(self.cfg.rewards, self)
         print("[INFO] Reward Manager: ", self.reward_manager)
@@ -182,7 +196,6 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
         - The function body is *not* executed on replay; only the captured CUDA graph is launched.
           Therefore, only capture stages that operate purely via persistent CUDA buffers.
         """
-        print("[INFO] Running captured graph for stage: ", stage)
         graph = self._wp_graphs.get(stage)
         if graph is None:
             with wp.ScopedCapture() as capture:
@@ -210,7 +223,7 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
 
     def step_warp_termination_compute(self) -> None:
         """Captured stage: compute terminations (env-step frequency)."""
-        self.reset_buf = self.termination_manager.compute()
+        wp.copy(self.reset_buf, self.termination_manager.compute())
         self.reset_terminated = self.termination_manager.terminated
         self.reset_time_outs = self.termination_manager.time_outs
 
@@ -252,12 +265,16 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
         # IMPORTANT: Do NOT re-wrap/replace the `wp.array` used by captured graphs each step.
         # Instead, copy the latest actions into the persistent buffer.
         with Timer(name="action_preprocess", msg="Action preprocessing took:", enable=True, format="us"):
+            # NOTE: keep a persistent action input buffer for graph pointer stability.
+            # IMPORTANT: Do NOT re-wrap/replace the `wp.array` used by captured graphs each step.
+            # Instead, copy the latest actions into the persistent buffer.
+            assert self._action_in_wp is not None
             action_device = action.to(self.device)
             if action_device.dtype != torch.float32:
                 action_device = action_device.float()
             if not action_device.is_contiguous():
                 action_device = action_device.contiguous()
-            action_wp = wp.from_torch(action_device, dtype=wp.float32)
+            wp.copy(self._action_in_wp, wp.from_torch(action_device, dtype=wp.float32))
 
         with Timer(
             name="action_manager.process_action",
@@ -266,7 +283,8 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
             format="us",
         ):
             self._wp_capture_or_launch(
-                stage="warp_action_process", calls=[{"fn": self.step_warp_action_process, "args": (action_wp,)}]
+                stage="warp_action_process",
+                calls=[{"fn": self.step_warp_action_process, "kwargs": {"action_wp": self._action_in_wp}}],
             )
 
         self.recorder_manager.record_pre_step()
@@ -316,7 +334,7 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
                 stage="warp_post_term_reward",
                 calls=[
                     {"fn": self.step_warp_termination_compute},
-                    {"fn": self.step_warp_reward_compute, "args": (float(self.step_dt),)},
+                    {"fn": self.step_warp_reward_compute, "kwargs": {"dt": float(self.step_dt)}},
                 ],
             )
 
@@ -335,13 +353,17 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
             self.recorder_manager.record_post_step()
 
         # -- reset envs that terminated/timed-out and log the episode information
+        # NOTE: Interim path (intentional).
+        # We still compact `reset_buf` into `env_ids` here because several reset-time managers/recorders
+        # are still `env_ids`-based. Do NOT remove/replace this until mask-based reset is end-to-end.
         with Timer(
             name="reset_selection",
             msg="Reset selection took:",
             enable=True,
             format="us",
         ):
-            reset_env_ids = self.reset_buf.nonzero(as_tuple=False).squeeze(-1)
+            reset_mask_torch = wp.to_torch(self.reset_buf)
+            reset_env_ids = reset_mask_torch.nonzero(as_tuple=False).squeeze(-1)
         if len(reset_env_ids) > 0:
             # trigger recorder terms for pre-reset calls
             self.recorder_manager.record_pre_reset(reset_env_ids)
@@ -352,7 +374,7 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
                 enable=True,
                 format="us",
             ):
-                self._reset_idx(reset_env_ids)
+                self._reset_idx(env_ids=reset_env_ids, env_mask=self.reset_buf)
 
             # if sensors are added to the scene, make sure we render to reflect changes in reset
             if self.sim.has_rtx_sensors() and self.cfg.num_rerenders_on_reset > 0:
@@ -381,7 +403,7 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
             ):
                 self._wp_capture_or_launch(
                     stage="warp_event_interval",
-                    calls=[{"fn": self.step_warp_event_interval, "args": (float(self.step_dt),)}],
+                    calls=[{"fn": self.step_warp_event_interval, "kwargs": {"dt": float(self.step_dt)}}],
                 )
 
         # -- compute observations
@@ -506,12 +528,49 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
         self.observation_space = gym.vector.utils.batch_space(self.single_observation_space, self.num_envs)
         self.action_space = gym.vector.utils.batch_space(self.single_action_space, self.num_envs)
 
-    def _reset_idx(self, env_ids: Sequence[int]):
+    def step_warp_reset_episode_length(self, env_mask: wp.array) -> None:
+        """Captured stage: reset episode-length buffer for selected envs (mask-based)."""
+        wp.launch(
+            kernel=_zero_masked_int64,
+            dim=self.num_envs,
+            inputs=[env_mask, self._episode_length_wp],
+            device=self.device,
+        )
+
+    def _reset_idx(
+        self,
+        env_ids: Sequence[int] | slice | torch.Tensor,
+        *,
+        env_mask: wp.array | None = None,
+    ):
         """Reset environments based on specified indices.
 
+        IMPORTANT:
+            This function always uses the **TerminationManager-produced Warp env mask** (`self.reset_buf`) to select
+            which envs to reset. The ids/mask conversion is performed in `step()` before calling this function.
+
+            In other words:
+            - If `env_mask` is provided, it **must** be `self.reset_buf` (Warp bool mask)
+            - If `env_mask` is not provided, this function will populate `self.reset_buf` from `env_ids`
+            - When `env_mask` is provided, `env_ids` **must** correspond to the same mask
+
         Args:
-            env_ids: List of environment ids which must be reset
+            env_ids: Environment indices to reset.
+            env_mask: Warp boolean env mask selecting envs to reset. Must be `self.reset_buf`.
+                If None, uses and populates `self.reset_buf` from `env_ids`.
         """
+        if env_mask is None:
+            # Base `reset()` / `reset_to()` call-path provides only `env_ids`.
+            # Populate the stable TerminationManager-owned mask (`self.reset_buf`) from ids.
+            env_mask = self.reset_buf
+            # Use the centralized env-id/mask resolution from the base Warp env, then copy into the
+            # stable TerminationManager-owned buffer (`self.reset_buf`) used by captured graphs.
+            resolved_mask = self.resolve_env_mask(env_ids=env_ids)
+            wp.copy(env_mask, resolved_mask)
+
+        if not isinstance(env_mask, wp.array):
+            raise TypeError(f"env_mask must be a wp.array (got {type(env_mask)}).")
+
         # update the curriculum for environments that need a reset
         with Timer(
             name="curriculum_manager.compute_reset",
@@ -527,22 +586,28 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
             enable=True,
             format="us",
         ):
-            self.scene.reset(env_ids)
-        # apply events such as randomizations for environments that need a reset
-        if "reset" in self.event_manager.available_modes:
-            env_step_count = self._sim_step_counter // self.cfg.decimation
-            with Timer(
-                name="event_manager.apply_reset",
-                msg="EventManager.apply (reset) took:",
-                enable=True,
-                format="us",
-            ):
-                self.event_manager.apply(mode="reset", env_ids=env_ids, global_env_step_count=env_step_count)
+            # self._wp_capture_or_launch(stage="warp_reset_scene", calls=[{"fn": self.scene.reset, "kwargs": {"env_ids": None, "mask": env_mask}}])
+            self.scene.reset(env_ids=env_ids)
+
+        with Timer(
+            name="event_manager.apply_reset",
+            msg="EventManager.apply (reset) took:",
+            enable=True,
+            format="us",
+        ):
+            if "reset" in self.event_manager.available_modes:
+                # TODO(jichuanh): If really needed, use warp kernel for update
+                env_step_count = self._sim_step_counter // self.cfg.decimation
+                # Update device-side scalar outside capture (captured graphs don't re-run Python).
+                self.global_env_step_count_wp.fill_(int(env_step_count))
+                self._wp_capture_or_launch(
+                    stage="warp_reset_events",
+                    calls=[{"fn": self.event_manager.apply, "kwargs": {"mode": "reset", "env_mask": env_mask}}],
+                )
 
         # iterate over all managers and reset them
         # this returns a dictionary of information which is stored in the extras
         # note: This is order-sensitive! Certain things need be reset before others.
-        self.extras["log"] = dict()
         # -- observation manager
         with Timer(
             name="observation_manager.reset",
@@ -550,30 +615,24 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
             enable=True,
             format="us",
         ):
-            info = self.observation_manager.reset(env_ids)
-        self.extras["log"].update(info)
-        # -- action manager
-        # TODO(jichuanh): mask should be natively provided
+            obs_info = self.observation_manager.reset(env_ids=env_ids, env_mask=env_mask)
+
+        # -- action + reward managers (captured, mask-based)
         with Timer(
-            name="action_manager.reset",
-            msg="ActionManager.reset took:",
+            name="action_reward_reset",
+            msg="Action+Reward reset took:",
             enable=True,
             format="us",
         ):
-            mask = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
-            mask[env_ids] = True
-            mask_wp = wp.from_torch(mask, dtype=wp.bool)
-            info = self.action_manager.reset(mask=mask_wp)
-        self.extras["log"].update(info)
-        # -- rewards manager
-        with Timer(
-            name="reward_manager.reset",
-            msg="RewardManager.reset took:",
-            enable=True,
-            format="us",
-        ):
-            info = self.reward_manager.reset(env_ids)
-        self.extras["log"].update(info)
+            self._wp_capture_or_launch(
+                stage="warp_reset_actions_rewards",
+                calls=[
+                    {"fn": self.action_manager.reset, "kwargs": {"mask": env_mask}},
+                    {"fn": self.reward_manager.reset, "kwargs": {"env_mask": env_mask}},
+                ],
+            )
+        action_info = {}
+        reward_info = self.reward_manager.episode_reward_extras
         # -- curriculum manager
         with Timer(
             name="curriculum_manager.reset",
@@ -581,8 +640,7 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
             enable=True,
             format="us",
         ):
-            info = self.curriculum_manager.reset(env_ids)
-        self.extras["log"].update(info)
+            curriculum_info = self.curriculum_manager.reset(env_ids=env_ids)
         # -- command manager
         with Timer(
             name="command_manager.reset",
@@ -590,8 +648,7 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
             enable=True,
             format="us",
         ):
-            info = self.command_manager.reset(env_ids)
-        self.extras["log"].update(info)
+            command_info = self.command_manager.reset(env_ids=env_ids)
         # -- event manager
         with Timer(
             name="event_manager.reset",
@@ -599,8 +656,7 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
             enable=True,
             format="us",
         ):
-            info = self.event_manager.reset(env_ids)
-        self.extras["log"].update(info)
+            event_info = self.event_manager.reset(env_ids=env_ids)
         # -- termination manager
         with Timer(
             name="termination_manager.reset",
@@ -608,8 +664,13 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
             enable=True,
             format="us",
         ):
-            info = self.termination_manager.reset(env_ids)
-        self.extras["log"].update(info)
+            termination_info = self.termination_manager.reset(env_ids=env_ids)
+            # self._wp_capture_or_launch(
+            #     stage="warp_termination_reset",
+            #     calls=[{"fn": self.termination_manager.reset, "kwargs": {"env_mask": env_mask}}],
+            # )
+        # termination_info = self.termination_manager.episode_termination_extras
+
         # -- recorder manager
         with Timer(
             name="recorder_manager.reset",
@@ -617,8 +678,25 @@ class ManagerBasedRLEnvWarp(ManagerBasedEnvWarp, gym.Env):
             enable=True,
             format="us",
         ):
-            info = self.recorder_manager.reset(env_ids)
-        self.extras["log"].update(info)
+            recorder_info = self.recorder_manager.reset(env_ids=env_ids)
 
         # reset the episode length buffer
-        self.episode_length_buf[env_ids] = 0
+        self._wp_capture_or_launch(
+            stage="warp_reset_episode_length",
+            calls=[{"fn": self.step_warp_reset_episode_length, "kwargs": {"env_mask": env_mask}}],
+        )
+
+        # aggregate logging info at the end (order-sensitive; avoid dict mutation inside captured stages)
+        log: dict[str, Any] = {}
+        for info in (
+            obs_info,
+            action_info,
+            reward_info,
+            curriculum_info,
+            command_info,
+            event_info,
+            termination_info,
+            recorder_info,
+        ):
+            log.update(info)
+        self.extras["log"] = log
