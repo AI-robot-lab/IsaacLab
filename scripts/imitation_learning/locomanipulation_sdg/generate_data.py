@@ -29,12 +29,14 @@ parser.add_argument(
 parser.add_argument(
     "--navigate_step",
     type=int,
+    default=None,
     help=(
-        "The step index in the input recording where the robot is ready to navigate.  Aka, where it has finished"
-        " lifting the object"
+        "The step index in the input recording where the robot is ready to navigate. Aka, where it has finished"
+        " lifting the object. If not provided, automatically uses the step where the right hand is at its highest"
+        " position to avoid touching the table during navigation."
     ),
 )
-parser.add_argument("--demo", type=str, default=None, help="The demo in the input dataset to use.")
+parser.add_argument("--demo", type=str, default=None, help="The demo in the input dataset to use, e.g. 'demo_0'")
 parser.add_argument("--num_runs", type=int, default=1, help="The number of trajectories to generate.")
 parser.add_argument(
     "--draw_visualization", type=bool, default=False, help="Draw the occupancy map and path planning visualization."
@@ -59,7 +61,7 @@ parser.add_argument(
 parser.add_argument(
     "--distance_threshold",
     type=float,
-    default=0.2,
+    default=0.05,
     help="The distance threshold in meters to perform state transitions between navigation and manipulation tasks.",
 )
 parser.add_argument(
@@ -83,7 +85,7 @@ parser.add_argument(
 parser.add_argument(
     "--approach_distance",
     type=float,
-    default=0.5,
+    default=0.7,
     help="An offset distance added to the destination to allow a buffer zone for reliably approaching the goal.",
 )
 parser.add_argument(
@@ -98,6 +100,31 @@ parser.add_argument(
     default=False,
     help="Enable Pinocchio.",
 )
+parser.add_argument(
+    "--background_usd_path",
+    type=str,
+    default=None,
+    help="Path to the USD file for the background asset",
+)
+parser.add_argument(
+    "--background_occupancy_yaml_file",
+    type=str,
+    default=None,
+    help="Path to the occupancy map YAML file for the background asset",
+)
+parser.add_argument(
+    "--high_res_video",
+    action="store_true",
+    default=False,
+    help="Whether to use high resolution video for the robot's POV camera.",
+)
+parser.add_argument(
+    "--seed",
+    type=int,
+    default=None,
+    help="Random seed for reproducibility.",
+)
+
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
 
@@ -112,17 +139,27 @@ simulation_app = app_launcher.app
 
 import enum
 import random
+from dataclasses import dataclass
 
 import gymnasium as gym
 import torch
 
 import omni.kit
+import omni.usd
 
+from isaaclab.managers import DatasetExportMode
 from isaaclab.utils import configclass
 from isaaclab.utils.datasets import EpisodeData, HDF5DatasetFileHandler
 
 import isaaclab_mimic.locomanipulation_sdg.envs  # noqa: F401
-from isaaclab_mimic.locomanipulation_sdg.data_classes import LocomanipulationSDGOutputData
+from isaaclab_mimic.locomanipulation_sdg.data_classes import (
+    LocomanipulationSDGOutputData,
+)
+
+if args_cli.seed is not None:
+    random.seed(args_cli.seed)
+    torch.manual_seed(args_cli.seed)
+
 from isaaclab_mimic.locomanipulation_sdg.envs.locomanipulation_sdg_env import LocomanipulationSDGEnv
 from isaaclab_mimic.locomanipulation_sdg.occupancy_map_utils import (
     OccupancyMap,
@@ -134,6 +171,45 @@ from isaaclab_mimic.locomanipulation_sdg.scene_utils import RelativePose, place_
 from isaaclab_mimic.locomanipulation_sdg.transform_utils import transform_inv, transform_mul, transform_relative_pose
 
 from isaaclab_tasks.utils import parse_env_cfg
+
+
+def find_highest_right_hand_step(episode_data: EpisodeData) -> int:
+    """Find the step in the episode where the right hand is at its highest height.
+
+    This is useful for determining the navigate_step, as keeping the hand at a high
+    position during navigation helps avoid touching the table when placing into a basket.
+
+    Args:
+        episode_data: The episode data to search through.
+
+    Returns:
+        The step index where the right hand Z position is highest.
+    """
+    if "actions" not in episode_data.data:
+        raise ValueError("Episode data does not contain actions.")
+
+    actions = episode_data.data["actions"]
+    num_steps = len(actions)
+
+    if num_steps == 0:
+        raise ValueError("Episode data has no actions.")
+
+    # Right hand pose is at indices 7:14 (x, y, z, qw, qx, qy, qz)
+    # Z position (height) is at index 9
+    highest_height = float("-inf")
+    highest_step = 0
+
+    RIGHT_HAND_Z_INDEX = 9
+
+    for step in range(num_steps):
+        action = actions[step]
+        right_hand_z = action[RIGHT_HAND_Z_INDEX].item()
+        if right_hand_z > highest_height:
+            highest_height = right_hand_z
+            highest_step = step
+
+    print(f"Found highest right hand position at step {highest_step} with height {highest_height:.4f}")
+    return highest_step
 
 
 class LocomanipulationSDGDataGenerationState(enum.IntEnum):
@@ -171,7 +247,7 @@ class LocomanipulationSDGControlConfig:
     linear_max: float = 1.0
     """Maximum allowed linear velocity (m/s)"""
 
-    distance_threshold: float = 0.1
+    distance_threshold: float = 0.05
     """Distance threshold for state transitions (m)"""
 
     following_offset: float = 0.6
@@ -183,9 +259,32 @@ class LocomanipulationSDGControlConfig:
     approach_distance: float = 1.0
     """Buffer distance from final goal (m)"""
 
+    drop_off_right_hand_position_threshold: float = 0.10
+    """Max position error in meters. A warning is printed if error exceeds this threshold during drop-off playback."""
+
+    drop_off_right_hand_orientation_threshold: float = 0.5
+    """Max orientation error in radians. A warning is printed if error exceeds this threshold during drop-off playback."""
+
+
+@dataclass
+class NavigationScene:
+    """Navigation scene data class."""
+
+    """The occupancy map of the navigation scene."""
+    occupancy_map: OccupancyMap
+    """The base path helper of the navigation scene."""
+    base_path_helper: ParameterizedPath
+    """The base goal of the navigation scene."""
+    base_goal: RelativePose
+    """The approach goal of the navigation scene."""
+    base_goal_approach: RelativePose
+
 
 def compute_navigation_velocity(
-    current_pose: torch.Tensor, target_xy: torch.Tensor, config: LocomanipulationSDGControlConfig
+    current_pose: torch.Tensor,
+    target_xy: torch.Tensor,
+    config: LocomanipulationSDGControlConfig,
+    target_yaw: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute linear and angular velocities for navigation control.
 
@@ -193,6 +292,8 @@ def compute_navigation_velocity(
         current_pose: Current robot pose [x, y, yaw]
         target_xy: Target position [x, y]
         config: Navigation control configuration
+        target_yaw: Optional target yaw angle. If None, the target yaw is computed
+            to align with the direction toward target_xy.
 
     Returns:
         Tuple of (linear_velocity, angular_velocity)
@@ -204,9 +305,10 @@ def compute_navigation_velocity(
     delta_xy = target_xy - current_xy
     delta_distance = torch.sqrt(torch.sum(delta_xy**2))
 
-    target_yaw = torch.arctan2(delta_xy[1], delta_xy[0])
-    delta_yaw = target_yaw - current_yaw
+    if target_yaw is None:
+        target_yaw = torch.arctan2(delta_xy[1], delta_xy[0])
     # Normalize angle to [-π, π]
+    delta_yaw = target_yaw - current_yaw
     delta_yaw = (delta_yaw + torch.pi) % (2 * torch.pi) - torch.pi
 
     # Compute control commands
@@ -224,7 +326,7 @@ def load_and_transform_recording_data(
     recording_step: int,
     reference_pose: torch.Tensor,
     target_pose: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """Load recording data and transform hand targets to current reference frame.
 
     Args:
@@ -247,12 +349,83 @@ def load_and_transform_recording_data(
     return left_hand_pose, right_hand_pose
 
 
+def sync_simulation_state(env: LocomanipulationSDGEnv):
+    """Push USD pose updates into physics, advance the sim, and sync back
+
+    Args:
+        env: The locomanipulation SDG environment
+    """
+    env.scene.write_data_to_sim()
+    env.sim.step(render=False)
+    env.scene.update(dt=env.physics_dt)
+
+
+def project_robot_state_into_env(env: LocomanipulationSDGEnv, input_episode_data: EpisodeData) -> torch.Tensor:
+    """Project the recorded robot pose and joint state into the current environment.
+
+    Args:
+        env: The locomanipulation SDG environment
+        input_episode_data: Input episode data
+
+    Returns:
+        The new robot pose
+    """
+    initial_state = env.load_input_data(input_episode_data, 0)
+    recording_initial_state = input_episode_data.get_initial_state()
+
+    new_robot_pose = transform_mul(
+        env.get_start_fixture().get_pose(),
+        transform_mul(transform_inv(initial_state.fixture_pose), initial_state.base_pose),
+    )
+
+    env.scene["robot"].write_root_pose_to_sim(new_robot_pose)
+    env.scene["robot"].write_root_velocity_to_sim(torch.zeros((1, 6), device=env.device))
+    env.scene["robot"].data.default_root_state[0, 0:7] = new_robot_pose[0]
+    env.scene["robot"].data.default_root_state[0, 7:] = 0.0
+
+    robot_state = recording_initial_state["articulation"]["robot"]
+    joint_position = robot_state["joint_position"][0].to(env.device)
+    joint_velocity = robot_state["joint_velocity"][0].to(env.device)
+
+    env.scene["robot"].data.default_joint_pos[0] = joint_position
+    env.scene["robot"].data.default_joint_vel[0] = joint_velocity
+    env.scene["robot"].write_joint_state_to_sim(joint_position[None, :], joint_velocity[None, :])
+
+    return new_robot_pose
+
+
+def project_object_state_into_env(env: LocomanipulationSDGEnv, input_episode_data: EpisodeData) -> torch.Tensor:
+    """Project the recorded object pose into the current environment.
+
+    Args:
+        env: The locomanipulation SDG environment
+        input_episode_data: Input episode data
+
+    Returns:
+        The new object pose
+    """
+    initial_state = env.load_input_data(input_episode_data, 0)
+
+    new_object_pose = transform_mul(
+        env.get_start_fixture().get_pose(),
+        transform_mul(transform_inv(initial_state.fixture_pose), initial_state.object_pose),
+    )
+
+    env.scene["object"].write_root_pose_to_sim(new_object_pose)
+    env.scene["object"].write_root_velocity_to_sim(torch.zeros((1, 6), device=env.device))
+    env.scene["object"].data.default_root_state[0, 0:7] = new_object_pose[0]
+    env.scene["object"].data.default_root_state[0, 7:] = 0.0
+
+    return new_object_pose
+
+
 def setup_navigation_scene(
     env: LocomanipulationSDGEnv,
     input_episode_data: EpisodeData,
     approach_distance: float,
     randomize_placement: bool = True,
-) -> tuple[OccupancyMap, ParameterizedPath, RelativePose, RelativePose]:
+    draw_visualization: bool = False,
+) -> NavigationScene | None:
     """Set up the navigation scene with occupancy map and path planning.
 
     Args:
@@ -262,40 +435,77 @@ def setup_navigation_scene(
         randomize_placement: Whether to randomize fixture placement
 
     Returns:
-        Tuple of (occupancy_map, path_helper, base_goal, base_goal_approach)
+        NavigationScene or None if the navigation scene setup failed.
     """
-    # Create base occupancy map
-    occupancy_map = merge_occupancy_maps(
-        [
-            OccupancyMap.make_empty(start=(-7, -7), end=(7, 7), resolution=0.05),
-            env.get_start_fixture().get_occupancy_map(),
-        ]
-    )
 
-    # Randomize fixture placement if enabled
-    if randomize_placement:
+    background_fixture = env.get_background_fixture()
+    if background_fixture is not None:
+        occupancy_map = background_fixture.get_occupancy_map()
+        fixtures = [env.get_start_fixture(), env.get_end_fixture()] + env.get_obstacle_fixtures()
+        if not randomize_placement:
+            raise ValueError("randomize_placement needs to be True when background_usd_path is provided")
+    else:
+        occupancy_map = merge_occupancy_maps(
+            [
+                OccupancyMap.make_empty(start=(-7, -7), end=(7, 7), resolution=0.05),
+                env.get_start_fixture().get_occupancy_map(),
+            ]
+        )
+
         fixtures = [env.get_end_fixture()] + env.get_obstacle_fixtures()
-        for fixture in fixtures:
-            place_randomly(fixture, occupancy_map.buffered_meters(1.0))
+
+    for fixture in fixtures:
+        if randomize_placement:
+            if not place_randomly(fixture, occupancy_map.buffered_meters(0.7), num_iter=5000):
+                print(f"Failed to randomize fixture placement for {fixture.entity_name}", flush=True)
+                return None
+
+            sync_simulation_state(env)
             occupancy_map = merge_occupancy_maps([occupancy_map, fixture.get_occupancy_map()])
 
-    # Compute goal poses from initial state
     initial_state = env.load_input_data(input_episode_data, 0)
+
     base_goal = RelativePose(
         relative_pose=transform_mul(transform_inv(initial_state.fixture_pose), initial_state.base_pose),
         parent=env.get_end_fixture(),
     )
     base_goal_approach = RelativePose(
-        relative_pose=torch.tensor([-approach_distance, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]), parent=base_goal
+        relative_pose=torch.tensor([-approach_distance, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]),
+        parent=base_goal,
     )
 
-    # Plan navigation path
+    project_robot_state_into_env(env, input_episode_data)
+    project_object_state_into_env(env, input_episode_data)
+
     base_path = plan_path(
         start=env.get_base(), end=base_goal_approach, occupancy_map=occupancy_map.buffered_meters(0.15)
     )
-    base_path_helper = ParameterizedPath(base_path)
 
-    return occupancy_map, base_path_helper, base_goal, base_goal_approach
+    if base_path is None:
+        return None
+
+    base_path_helper = ParameterizedPath(base_path)
+    if len(base_path_helper.points) <= 2:
+        print(f"Base path does not have enough points: {len(base_path_helper.points)} points", flush=True)
+        return None
+
+    sync_simulation_state(env)
+
+    if draw_visualization:
+        occupancy_map_add_to_stage(
+            occupancy_map,
+            stage=omni.usd.get_context().get_stage(),
+            path="/OccupancyMap",
+            z_offset=0.01,
+            draw_path=base_path_helper.points,
+        )
+
+    return NavigationScene(
+        occupancy_map=occupancy_map,
+        base_path_helper=base_path_helper,
+        base_goal=base_goal,
+        base_goal_approach=base_goal_approach,
+    )
 
 
 def handle_grasp_state(
@@ -477,8 +687,13 @@ def handle_approach_state(
     current_pose = env.get_base().get_pose_2d()[0]
 
     # Navigate directly to final goal position
-    goal_xy = base_goal.get_pose_2d()[0, :2]
-    linear_velocity, angular_velocity = compute_navigation_velocity(current_pose, goal_xy, config)
+    goal_pose_2d = base_goal.get_pose_2d()[0]
+    goal_xy = goal_pose_2d[:2]
+    goal_yaw = goal_pose_2d[2]
+
+    linear_velocity, angular_velocity = compute_navigation_velocity(current_pose, goal_xy, config, target_yaw=goal_yaw)
+
+    angular_velocity = config.angular_gain * angular_velocity
 
     # Set control targets
     output_data.data_generation_state = int(LocomanipulationSDGDataGenerationState.APPROACH)
@@ -492,15 +707,21 @@ def handle_approach_state(
     output_data.right_hand_pose_target = transform_relative_pose(
         recording_item.right_hand_pose_target, recording_item.base_pose, env.get_base().get_pose()
     )[0]
+    output_data.right_hand_pose_target[2] += 0.15  # Raise right hand by 15 cm
     output_data.left_hand_joint_positions_target = recording_item.left_hand_joint_positions_target
     output_data.right_hand_joint_positions_target = recording_item.right_hand_joint_positions_target
 
     # Check if close enough to final goal to start drop-off
     distance_to_goal = torch.sqrt(torch.sum((current_pose[:2] - goal_xy) ** 2))
 
+    delta_yaw = goal_yaw - current_pose[2]
+    delta_yaw = (delta_yaw + torch.pi) % (2 * torch.pi) - torch.pi
+
+    close_enough = abs(delta_yaw) < config.angle_threshold and distance_to_goal < config.distance_threshold
+
     return (
         LocomanipulationSDGDataGenerationState.DROP_OFF_OBJECT
-        if distance_to_goal < config.distance_threshold
+        if close_enough
         else LocomanipulationSDGDataGenerationState.APPROACH
     )
 
@@ -530,15 +751,7 @@ def handle_drop_off_state(
     if recording_item is None:
         return recording_step, None
 
-    # Compute orientation control to face target orientation
-    current_pose = env.get_base().get_pose_2d()[0]
-    target_pose = base_goal.get_pose_2d()[0]
-    current_yaw = current_pose[2]
-    target_yaw = target_pose[2]
-    delta_yaw = target_yaw - current_yaw
-    delta_yaw = (delta_yaw + torch.pi) % (2 * torch.pi) - torch.pi
-
-    angular_velocity = config.angular_gain * delta_yaw
+    angular_velocity = 0.0
     linear_velocity = 0.0  # Stay in place while orienting
 
     # Set control targets
@@ -560,8 +773,29 @@ def handle_drop_off_state(
     output_data.left_hand_joint_positions_target = recording_item.left_hand_joint_positions_target
     output_data.right_hand_joint_positions_target = recording_item.right_hand_joint_positions_target
 
-    # Continue playback if orientation is within threshold
-    next_recording_step = recording_step + 1 if abs(delta_yaw) < config.angle_threshold else recording_step
+    current_right_hand_pose = env.get_right_hand().get_pose()[0]
+    target_right_hand_pose = output_data.right_hand_pose_target
+
+    position_distance = torch.norm(current_right_hand_pose[:3] - target_right_hand_pose[:3])
+    dot_quat = torch.abs(torch.dot(current_right_hand_pose[3:], target_right_hand_pose[3:]))
+    orientation_distance = 2.0 * torch.acos(torch.clamp(dot_quat, min=0.0, max=1.0))
+
+    position_distance_val = position_distance.item()
+    orientation_distance_val = orientation_distance.item()
+    right_hand_position_close = position_distance_val < config.drop_off_right_hand_position_threshold
+    right_hand_orientation_close = orientation_distance_val < config.drop_off_right_hand_orientation_threshold
+    right_hand_pose_close = right_hand_position_close and right_hand_orientation_close
+
+    if not right_hand_pose_close:
+        print(
+            f"WARNING: [Drop Off State] Right hand pose error exceeds threshold (pos err: {position_distance_val:.3f}, "
+            f"orient err: {orientation_distance_val:.3f}) thresholds (pos: "
+            f"{config.drop_off_right_hand_position_threshold}, orient: "
+            f"{config.drop_off_right_hand_orientation_threshold}).",
+            flush=True,
+        )
+
+    next_recording_step = recording_step + 1
 
     return next_recording_step, LocomanipulationSDGDataGenerationState.DROP_OFF_OBJECT
 
@@ -572,7 +806,7 @@ def populate_output_data(
     base_goal: RelativePose,
     base_goal_approach: RelativePose,
     base_path: torch.Tensor,
-) -> None:
+):
     """Populate remaining output data fields.
 
     Args:
@@ -609,12 +843,12 @@ def replay(
     angular_gain: float = 2.0,
     linear_gain: float = 1.0,
     linear_max: float = 1.0,
-    distance_threshold: float = 0.1,
+    distance_threshold: float = 0.05,
     following_offset: float = 0.6,
     angle_threshold: float = 0.2,
     approach_distance: float = 1.0,
     randomize_placement: bool = True,
-) -> None:
+) -> bool:
     """Replay a locomanipulation SDG episode with state machine control.
 
     This function implements a state machine for locomanipulation SDG, where the robot:
@@ -654,29 +888,24 @@ def replay(
         approach_distance=approach_distance,
     )
 
-    # Set up navigation scene and path planning
-    occupancy_map, base_path_helper, base_goal, base_goal_approach = setup_navigation_scene(
-        env, input_episode_data, approach_distance, randomize_placement
+    nav_scene = setup_navigation_scene(
+        env, input_episode_data, approach_distance, randomize_placement, draw_visualization
     )
-
-    # Visualize occupancy map and path if requested
-    if draw_visualization:
-        occupancy_map_add_to_stage(
-            occupancy_map,
-            stage=omni.usd.get_context().get_stage(),
-            path="/OccupancyMap",
-            z_offset=0.01,
-            draw_path=base_path_helper.points,
-        )
+    if nav_scene is None:
+        print("Failed to setup navigation scene", flush=True)
+        return False
 
     # Initialize state machine
     output_data = LocomanipulationSDGOutputData()
     current_state = LocomanipulationSDGDataGenerationState.GRASP_OBJECT
+    previous_state = None
     recording_step = 0
 
     # Main simulation loop with state machine
     while simulation_app.is_running() and not simulation_app.is_exiting():
-        print(f"Current state: {current_state.name}, Recording step: {recording_step}")
+        if current_state != previous_state:
+            print(f"State changed: {current_state.name}, Recording step: {recording_step}", flush=True)
+            previous_state = current_state
 
         # Execute state-specific logic using helper functions
         if current_state == LocomanipulationSDGDataGenerationState.GRASP_OBJECT:
@@ -691,24 +920,32 @@ def replay(
 
         elif current_state == LocomanipulationSDGDataGenerationState.NAVIGATE:
             current_state = handle_navigate_state(
-                env, input_episode_data, recording_step, base_path_helper, base_goal_approach, config, output_data
+                env,
+                input_episode_data,
+                recording_step,
+                nav_scene.base_path_helper,
+                nav_scene.base_goal_approach,
+                config,
+                output_data,
             )
 
         elif current_state == LocomanipulationSDGDataGenerationState.APPROACH:
             current_state = handle_approach_state(
-                env, input_episode_data, recording_step, base_goal, config, output_data
+                env, input_episode_data, recording_step, nav_scene.base_goal, config, output_data
             )
 
         elif current_state == LocomanipulationSDGDataGenerationState.DROP_OFF_OBJECT:
             recording_step, next_state = handle_drop_off_state(
-                env, input_episode_data, recording_step, base_goal, config, output_data
+                env, input_episode_data, recording_step, nav_scene.base_goal, config, output_data
             )
             if next_state is None:  # End of episode data
                 break
             current_state = next_state
 
         # Populate additional output data fields
-        populate_output_data(env, output_data, base_goal, base_goal_approach, base_path_helper.points)
+        populate_output_data(
+            env, output_data, nav_scene.base_goal, nav_scene.base_goal_approach, nav_scene.base_path_helper.points
+        )
 
         # Attach output data to environment for recording
         env._locomanipulation_sdg_output_data = output_data
@@ -721,8 +958,25 @@ def replay(
             left_hand_pose_target=output_data.left_hand_pose_target,
             right_hand_pose_target=output_data.right_hand_pose_target,
         )
+        _, _, reset_terminated, reset_time_outs, _ = env.step(action)
 
-        env.step(action)
+        if reset_terminated[0] or reset_time_outs[0]:
+            print(f"Environment terminated at state {current_state.name}, step {recording_step}", flush=True)
+            success_terminated = False
+
+            # Check if termination was due to success
+            if hasattr(env, "termination_manager") and "success" in env.termination_manager.active_terms:
+                success_terminated = bool(env.termination_manager.get_term("success")[0].item())
+
+            if success_terminated:
+                print(f"✓ Success termination at state {current_state.name}, step {recording_step}", flush=True)
+            else:
+                print(f"✗ Non-success termination at state {current_state.name}, step {recording_step}", flush=True)
+
+            return success_terminated
+
+    print("Replay completed!", flush=True)
+    return False
 
 
 if __name__ == "__main__":
@@ -737,6 +991,14 @@ if __name__ == "__main__":
         env_cfg.sim.device = "cpu"
         env_cfg.recorders.dataset_export_dir_path = os.path.dirname(args_cli.output_file)
         env_cfg.recorders.dataset_filename = os.path.basename(args_cli.output_file)
+        env_cfg.recorders.dataset_export_mode = DatasetExportMode.EXPORT_SUCCEEDED_ONLY
+        env_cfg.recorders.export_in_record_pre_reset = True
+
+        if args_cli.background_usd_path is not None and args_cli.background_occupancy_yaml_file is not None:
+            env_cfg.background_usd_path = args_cli.background_usd_path
+            env_cfg.background_occupancy_yaml_file = args_cli.background_occupancy_yaml_file
+
+        env_cfg.high_res_video = args_cli.high_res_video
 
         env = gym.make(args_cli.task, cfg=env_cfg).unwrapped
 
@@ -744,7 +1006,10 @@ if __name__ == "__main__":
         input_dataset_file_handler = HDF5DatasetFileHandler()
         input_dataset_file_handler.open(args_cli.dataset)
 
-        for i in range(args_cli.num_runs):
+        run_id = 0
+        success_runs = 0
+
+        while success_runs < args_cli.num_runs:
             if args_cli.demo is None:
                 demo = random.choice(list(input_dataset_file_handler.get_episode_names()))
             else:
@@ -752,11 +1017,17 @@ if __name__ == "__main__":
 
             input_episode_data = input_dataset_file_handler.load_episode(demo, args_cli.device)
 
-            replay(
+            # Determine navigate_step: use provided value or find step with highest hand position
+            if args_cli.navigate_step is not None:
+                navigate_step = args_cli.navigate_step
+            else:
+                navigate_step = find_highest_right_hand_step(input_episode_data)
+
+            success = replay(
                 env=env,
                 input_episode_data=input_episode_data,
                 lift_step=args_cli.lift_step,
-                navigate_step=args_cli.navigate_step,
+                navigate_step=navigate_step,
                 draw_visualization=args_cli.draw_visualization,
                 angular_gain=args_cli.angular_gain,
                 linear_gain=args_cli.linear_gain,
@@ -768,7 +1039,15 @@ if __name__ == "__main__":
                 randomize_placement=args_cli.randomize_placement,
             )
 
-        env.reset()  # FIXME: hack to handle missing final recording
+            run_id += 1
+
+            if success:
+                success_runs += 1
+                print("successful episodes count", env.recorder_manager.exported_successful_episode_count, flush=True)
+            else:
+                print(f"Run {run_id}: failed to generate data for demo {demo}", flush=True)
+
+        env.recorder_manager.close()
         env.close()
 
         simulation_app.close()
