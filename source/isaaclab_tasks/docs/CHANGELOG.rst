@@ -1,6 +1,14 @@
 Changelog
 ---------
 
+1.0.1 (2026-02-05)
+~~~~~~~~~~~~~~~~~~~~
+
+Added
+^^^^^
+
+* Added ``Isaac-Deploy-Reach-Rizon4s-ROS`` environments.
+
 1.0.0 (2026-01-30)
 ~~~~~~~~~~~~~~~~~~
 
