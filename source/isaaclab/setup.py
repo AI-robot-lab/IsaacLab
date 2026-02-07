@@ -29,11 +29,19 @@ INSTALL_REQUIRES = [
     "gymnasium==1.2.1",
     # procedural-generation
     "trimesh",
-    "pyglet<2",
+    "pyglet>=2.1.6",
     # image processing
     "transformers==4.57.6",
     "einops",  # needed for transformers, doesn't always auto-install
-    "warp-lang",
+    "warp-lang>=1.11.0.dev20251205",
+    # newton visualizers / backend dependencies
+    "mujoco>=3.4.0.dev839962392",
+    "mujoco-warp>=0.0.1",
+    "cbor2>=5.7.0",
+    "newton @ git+https://github.com/newton-physics/newton.git@d435c418b6510f628fbb613736e2cfa4ad7968f3",
+    "imgui_bundle>=1.92.0",
+    "PyOpenGL-accelerate==3.1.10",
+    "rerun-sdk>=0.27.1",
     "matplotlib>=3.10.3",  # minimum version for Python 3.12 support
     # make sure this is consistent with isaac sim version
     "pillow==12.0.0",
@@ -58,6 +66,8 @@ INSTALL_REQUIRES += [
     f"daqp==0.7.2 ; platform_system == 'Linux' and ({SUPPORTED_ARCHS_ARM})",
     # required by isaaclab.devices.openxr.retargeters.humanoid.fourier.gr1_t2_dex_retargeting_utils
     f"dex-retargeting==0.5.0 ; platform_system == 'Linux' and ({SUPPORTED_ARCHS})",
+    f"usd-core==25.05.0 ; platform_system == 'Linux' and ({SUPPORTED_ARCHS})",
+    f"usd-exchange>=2.1 ; platform_system == 'Linux' and ({SUPPORTED_ARCHS_ARM})",
 ]
 
 PYTORCH_INDEX_URL = ["https://download.pytorch.org/whl/cu128"]
