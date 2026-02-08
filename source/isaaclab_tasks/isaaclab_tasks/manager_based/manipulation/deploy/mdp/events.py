@@ -200,6 +200,8 @@ class set_robot_to_grasp_pose(ManagerTermBase):
             raise ValueError(f"End effector body '{self.end_effector_body_name}' not found in robot")
         self.eef_idx = eef_indices[0]
 
+        print(f"end_effector_body_name : {self.end_effector_body_name}")
+        print(f"eef_idx : {self.eef_idx}")
         # Find jacobian body index (for fixed-base robots, subtract 1)
         self.jacobi_body_idx = self.eef_idx - 1
 
@@ -317,17 +319,26 @@ class set_robot_to_grasp_pose(ManagerTermBase):
                 jacobian_type="geometric",
                 rot_error_type="axis_angle",
             )
-            delta_hand_pose = torch.cat((pos_error, axis_angle_error), dim=-1)
+            # Only use position error, ignore rotation
+            zero_rot_error = torch.zeros_like(axis_angle_error)
+            delta_hand_pose = torch.cat((pos_error, zero_rot_error), dim=-1)
 
-            # Check convergence
+            # Check convergence (only position, not rotation)
             pos_error_norm = torch.norm(pos_error, dim=-1)
             rot_error_norm = torch.norm(axis_angle_error, dim=-1)
 
-            if torch.all(pos_error_norm < pos_threshold) and torch.all(rot_error_norm < rot_threshold):
+
+            print(f"pos_error_norm: {pos_error_norm}")
+            print(f"rot_error_norm: {rot_error_norm}")
+            print(f"axis_angle_error: {axis_angle_error}")
+            print(f"eef_quat: {eef_quat}")
+            print(f"grasp_object_quat: {grasp_object_quat}")
+
+            if torch.all(pos_error_norm < pos_threshold):
                 break
 
             # Solve IK using jacobian
-            jacobians = self.robot_asset.root_view.get_jacobians().clone()
+            jacobians = self.robot_asset.root_physx_view.get_jacobians().clone()
             jacobian = jacobians[env_ids, self.jacobi_body_idx, :, :]
 
             delta_dof_pos = fc._get_delta_dof_pos(
@@ -345,6 +356,14 @@ class set_robot_to_grasp_pose(ManagerTermBase):
             self.robot_asset.set_joint_position_target(joint_pos, env_ids=env_ids)
             self.robot_asset.set_joint_velocity_target(joint_vel, env_ids=env_ids)
             self.robot_asset.write_joint_state_to_sim(joint_pos, joint_vel, env_ids=env_ids)
+
+            for _ in range(5):
+                env.sim.render()
+                input("Press Enter to continue...")
+
+        for _ in range(5):
+            env.sim.render()
+            input("Press Enter to continue outside loop...")
 
         # Set gripper to grasp position
         joint_pos = self.robot_asset.data.joint_pos[env_ids].clone()
