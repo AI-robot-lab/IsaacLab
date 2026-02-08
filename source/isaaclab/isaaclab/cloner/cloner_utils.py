@@ -301,7 +301,13 @@ def newton_replicate(
         p = ModelBuilder(up_axis=up_axis)
         solvers.SolverMuJoCo.register_custom_attributes(p)
         inverse_env_xform = get_inverse_env_xform(stage, src_path)
-        p.add_usd(stage, root_path=src_path, load_visual_shapes=True, skip_mesh_approximation=True, xform=inverse_env_xform,)
+        p.add_usd(
+            stage,
+            root_path=src_path,
+            load_visual_shapes=True,
+            skip_mesh_approximation=True,
+            xform=inverse_env_xform,
+        )
         if simplify_meshes:
             p.approximate_meshes("convex_hull")
         protos[src_path] = p
@@ -505,13 +511,17 @@ def get_inverse_env_xform(stage, src_path: str):
     xform_cache = UsdGeom.XformCache()
     world_xform = xform_cache.GetLocalToWorldTransform(env_prim)
 
-    # Extract translation and rotation
-    translation = world_xform.ExtractTranslation()
-    rotation = world_xform.ExtractRotationQuat()
+    # Get the inverse of the world transform
+    inv_xform = world_xform.GetInverse()
 
-    # Create inverse transform (negate translation, invert rotation)
-    inv_pos = (-translation[0], -translation[1], -translation[2])
-    # For identity rotation, just use identity quat
-    inv_quat = (0.0, 0.0, 0.0, 1.0)  # Assuming no rotation on envs
+    # Extract translation and rotation from inverse
+    inv_translation = inv_xform.ExtractTranslation()
+    inv_rotation = inv_xform.ExtractRotationQuat()
+
+    # Convert to warp format (x, y, z) for position and (x, y, z, w) for quaternion
+    inv_pos = (inv_translation[0], inv_translation[1], inv_translation[2])
+    # USD quaternion is (real, i, j, k) = (w, x, y, z), warp expects (x, y, z, w)
+    inv_quat = (inv_rotation.GetImaginary()[0], inv_rotation.GetImaginary()[1], 
+                inv_rotation.GetImaginary()[2], inv_rotation.GetReal())
 
     return wp.transform(inv_pos, inv_quat)
