@@ -288,6 +288,36 @@ def close_stage(callback_fn: Callable[[bool, str], None] | None = None) -> bool:
     return result
 
 
+def is_prim_deletable(prim: Usd.Prim) -> bool:
+    """Check if a prim can be safely deleted.
+
+    This function checks various conditions to determine if a prim should be deleted:
+    - Root prim ("/") cannot be deleted
+    - Prims under "/Render" namespace are preserved
+    - Prims with "no_delete" metadata are preserved
+    - Prims hidden in stage window are preserved
+    - Ancestral prims (from USD references) cannot be deleted
+
+    Args:
+        prim: The USD prim to check.
+
+    Returns:
+        True if the prim can be deleted, False otherwise.
+    """
+    prim_path = prim.GetPath().pathString
+    if prim_path == "/":
+        return False
+    if prim_path.startswith("/Render"):
+        return False
+    if prim.GetMetadata("no_delete"):
+        return False
+    if prim.GetMetadata("hide_in_stage_window"):
+        return False
+    if omni.usd.check_ancestral(prim):
+        return False
+    return True
+
+
 def clear_stage(predicate: Callable[[Usd.Prim], bool] | None = None) -> None:
     """Deletes all prims in the stage without populating the undo command buffer.
 
@@ -316,31 +346,14 @@ def clear_stage(predicate: Callable[[Usd.Prim], bool] | None = None) -> None:
     from .prims import delete_prim
     from .queries import get_all_matching_child_prims
 
-    def _default_predicate(prim: Usd.Prim) -> bool:
-        """Check if the prim should be deleted."""
-        prim_path = prim.GetPath().pathString
-        if prim_path == "/":
-            return False
-        if prim_path.startswith("/Render"):
-            return False
-        if prim.GetMetadata("no_delete"):
-            return False
-        if prim.GetMetadata("hide_in_stage_window"):
-            return False
-        if omni.usd.check_ancestral(prim):
-            return False
-        return True
-
     def _predicate_from_path(prim: Usd.Prim) -> bool:
         if predicate is None:
-            return _default_predicate(prim)
-        return predicate(prim)
+            return is_prim_deletable(prim)
+        # Custom predicate must also pass the deletable check
+        return predicate(prim) and is_prim_deletable(prim)
 
     # get all prims to delete
-    if predicate is None:
-        prims = get_all_matching_child_prims("/", _default_predicate)
-    else:
-        prims = get_all_matching_child_prims("/", _predicate_from_path)
+    prims = get_all_matching_child_prims("/", _predicate_from_path)
     # convert prims to prim paths
     prim_paths_to_delete = [prim.GetPath().pathString for prim in prims]
     # delete prims
@@ -440,7 +453,6 @@ def attach_stage_to_usd_context(attaching_early: bool = False):
     import carb
     import omni.physx
     import omni.usd
-    from isaacsim.core.simulation_manager import SimulationManager
 
     from isaaclab.sim.simulation_context import SimulationContext
 
@@ -472,21 +484,6 @@ def attach_stage_to_usd_context(attaching_early: bool = False):
             " does not support stage in memory."
         )
 
-    # skip this callback to avoid wiping the stage after attachment
-    SimulationContext.instance().skip_next_stage_open_callback()
-
-    # disable stage open callback to avoid clearing callbacks
-    SimulationManager.enable_stage_open_callback(False)
-
-    # enable physics fabric
-    SimulationContext.instance()._physics_context.enable_fabric(True)  # type: ignore
-
-    # attach stage to usd context
+    # Enable physics fabric and attach stage to usd context for rendering
+    SimulationContext.instance().set_setting("/isaaclab/fabric_enabled", True)
     omni.usd.get_context().attach_stage_with_callback(stage_id)
-
-    # attach stage to physx
-    physx_sim_interface = omni.physx.get_physx_simulation_interface()
-    physx_sim_interface.attach_stage(stage_id)
-
-    # re-enable stage open callback
-    SimulationManager.enable_stage_open_callback(True)

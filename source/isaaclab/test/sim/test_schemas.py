@@ -15,6 +15,7 @@ simulation_app = AppLauncher(headless=True).app
 import math
 
 import pytest
+from isaaclab_physx.physics import PhysxCfg
 
 from pxr import UsdPhysics
 
@@ -33,7 +34,7 @@ def setup_simulation():
     # Simulation time-step
     dt = 0.1
     # Load kit helper
-    sim = SimulationContext(SimulationCfg(dt=dt))
+    sim = SimulationContext(SimulationCfg(physics=PhysxCfg(dt=dt)))
     # Set some default values for test
     arti_cfg = schemas.ArticulationRootPropertiesCfg(
         enabled_self_collisions=False,
@@ -76,8 +77,6 @@ def setup_simulation():
     # Teardown
     sim._disable_app_control_on_stop_handle = True  # prevent timeout
     sim.stop()
-    sim.clear()
-    sim.clear_all_callbacks()
     sim.clear_instance()
 
 

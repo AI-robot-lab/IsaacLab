@@ -15,6 +15,8 @@ simulation_app = AppLauncher(headless=True, enable_cameras=True).app
 
 import pytest
 import torch
+from isaaclab_physx.physics import PhysxCfg
+from isaaclab_physx.visualizers import RenderMode
 
 import omni.usd
 
@@ -27,7 +29,7 @@ from isaaclab.envs import (
     ManagerBasedRLEnvCfg,
 )
 from isaaclab.scene import InteractiveSceneCfg
-from isaaclab.sim import SimulationCfg, SimulationContext
+from isaaclab.sim import SimulationCfg
 from isaaclab.utils import configclass
 
 
@@ -47,7 +49,7 @@ def create_manager_based_env(render_interval: int):
 
         decimation: int = 4
         episode_length_s: float = 100.0
-        sim: SimulationCfg = SimulationCfg(dt=0.005, render_interval=render_interval)
+        sim: SimulationCfg = SimulationCfg(render_interval=render_interval, physics=PhysxCfg(dt=0.005))
         scene: InteractiveSceneCfg = InteractiveSceneCfg(num_envs=1, env_spacing=1.0)
         actions: EmptyManagerCfg = EmptyManagerCfg()
         observations: EmptyManagerCfg = EmptyManagerCfg()
@@ -64,7 +66,7 @@ def create_manager_based_rl_env(render_interval: int):
 
         decimation: int = 4
         episode_length_s: float = 100.0
-        sim: SimulationCfg = SimulationCfg(dt=0.005, render_interval=render_interval)
+        sim: SimulationCfg = SimulationCfg(render_interval=render_interval, physics=PhysxCfg(dt=0.005))
         scene: InteractiveSceneCfg = InteractiveSceneCfg(num_envs=1, env_spacing=1.0)
         actions: EmptyManagerCfg = EmptyManagerCfg()
         observations: EmptyManagerCfg = EmptyManagerCfg()
@@ -85,7 +87,7 @@ def create_direct_rl_env(render_interval: int):
         action_space: int = 0
         observation_space: int = 0
         episode_length_s: float = 100.0
-        sim: SimulationCfg = SimulationCfg(dt=0.005, render_interval=render_interval)
+        sim: SimulationCfg = SimulationCfg(render_interval=render_interval, physics=PhysxCfg(dt=0.005))
         scene: InteractiveSceneCfg = InteractiveSceneCfg(num_envs=1, env_spacing=1.0)
 
     class Env(DirectRLEnv):
@@ -174,7 +176,8 @@ def test_env_rendering_logic(env_type, render_interval, physics_callback, render
 
     # check that we are in partial rendering mode for the environment
     # this is enabled due to app launcher setting "enable_cameras=True"
-    assert env.sim.render_mode == SimulationContext.RenderMode.PARTIAL_RENDERING
+    # Access render mode through the first visualizer (OVVisualizer)
+    assert env.sim.visualizers[0].render_mode == RenderMode.PARTIAL_RENDERING
 
     # add physics and render callbacks
     env.sim.add_physics_callback("physics_step", physics_cb)

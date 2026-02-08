@@ -35,6 +35,7 @@ simulation_app = app_launcher.app
 import math
 
 import torch
+from isaaclab_physx.physics import PhysxCfg
 
 import isaacsim.util.debug_draw._debug_draw as omni_debug_draw
 
@@ -165,7 +166,7 @@ def run_simulator(sim: sim_utils.SimulationContext, scene_entities: dict):
 def main():
     """Main function."""
     # Load kit helper
-    sim_cfg = sim_utils.SimulationCfg(dt=0.005, device=args_cli.device)
+    sim_cfg = sim_utils.SimulationCfg(device=args_cli.device, physics=PhysxCfg(dt=0.005))
     sim = SimulationContext(sim_cfg)
     # Set main camera
     sim.set_camera_view(eye=[2.5, 2.5, 2.5], target=[0.0, 0.0, 0.0])

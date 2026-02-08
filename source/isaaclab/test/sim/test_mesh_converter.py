@@ -18,6 +18,7 @@ import random
 import tempfile
 
 import pytest
+from isaaclab_physx.physics import PhysxCfg
 
 import omni
 from pxr import UsdGeom, UsdPhysics
@@ -66,13 +67,11 @@ def sim():
     # Simulation time-step
     dt = 0.01
     # Load kit helper
-    sim = SimulationContext(SimulationCfg(dt=dt))
+    sim = SimulationContext(SimulationCfg(physics=PhysxCfg(dt=dt)))
     yield sim
     # stop simulation
     sim.stop()
     # cleanup stage and context
-    sim.clear()
-    sim.clear_all_callbacks()
     sim.clear_instance()
 
 

@@ -21,6 +21,7 @@ import os
 import numpy as np
 import pytest
 import torch
+from isaaclab_physx.physics import PhysxCfg
 
 import omni.replicator.core as rep
 from pxr import Gf
@@ -69,7 +70,7 @@ def setup() -> tuple[sim_utils.SimulationContext, RayCasterCameraCfg, float]:
     # Simulation time-step
     dt = 0.01
     # Load kit helper
-    sim_cfg = sim_utils.SimulationCfg(dt=dt)
+    sim_cfg = sim_utils.SimulationCfg(physics=PhysxCfg(dt=dt))
     sim = sim_utils.SimulationContext(sim_cfg)
     # Ground-plane
     mesh = make_plane(size=(100, 100), height=0.0, center_zero=True)
@@ -87,7 +88,6 @@ def teardown(sim: sim_utils.SimulationContext):
     # note: cannot use self.sim.stop() since it does one render step after stopping!! This doesn't make sense :(
     sim._timeline.stop()
     # clear the stage
-    sim.clear_all_callbacks()
     sim.clear_instance()
 
 

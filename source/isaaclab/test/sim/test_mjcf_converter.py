@@ -15,6 +15,7 @@ simulation_app = AppLauncher(headless=True).app
 import os
 
 import pytest
+from isaaclab_physx.physics import PhysxCfg
 
 from isaacsim.core.utils.extensions import enable_extension, get_extension_path_from_name
 
@@ -31,7 +32,7 @@ def test_setup_teardown():
 
     # Setup: Create simulation context
     dt = 0.01
-    sim = SimulationContext(SimulationCfg(dt=dt))
+    sim = SimulationContext(SimulationCfg(physics=PhysxCfg(dt=dt)))
 
     # Setup: Create MJCF config
     enable_extension("isaacsim.asset.importer.mjcf")
@@ -48,8 +49,6 @@ def test_setup_teardown():
 
     # Teardown: Cleanup simulation
     sim.stop()
-    sim.clear()
-    sim.clear_all_callbacks()
     sim.clear_instance()
 
 
